@@ -1,0 +1,56 @@
+-- Khaana Khaya? Core D1 Schema (Day 1 - Day 4)
+
+CREATE TABLE IF NOT EXISTS members (
+  id TEXT PRIMARY KEY,
+  circle_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  phone_number TEXT NOT NULL,
+  preferred_language TEXT NOT NULL,
+  last_called_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS voice_drops (
+  id TEXT PRIMARY KEY,
+  author_id TEXT NOT NULL,
+  about_member_id TEXT NOT NULL,
+  raw_transcript TEXT NOT NULL,
+  clean_text TEXT NOT NULL,
+  source_lang TEXT NOT NULL,
+  english_canonical_text TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_voice_drops_member_created
+  ON voice_drops (about_member_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sparks (
+  id TEXT PRIMARY KEY,
+  member_id TEXT NOT NULL,
+  token TEXT UNIQUE NOT NULL,
+  question_native TEXT NOT NULL,
+  question_english TEXT NOT NULL,
+  status TEXT NOT NULL,
+  reply_drop_id TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS whispers (
+  member_id TEXT PRIMARY KEY,
+  whisper_text TEXT NOT NULL,
+  audio_mp3 BLOB,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS care_states (
+  member_id TEXT PRIMARY KEY,
+  quoted_health_raw TEXT,
+  quoted_health_english TEXT,
+  pending_promises_json TEXT NOT NULL,
+  emotional_tone REAL,
+  urgency_choice TEXT,
+  call_now_prob REAL,
+  updated_at INTEGER NOT NULL
+);

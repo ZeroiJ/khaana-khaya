@@ -1,0 +1,502 @@
+import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { SARVAM_LANGUAGES } from '@khaana/shared';
+import { VoiceRecorder, type RecordedClip } from './components/VoiceRecorder';
+import {
+  ApiError,
+  createMember,
+  fetchHealth,
+  fetchMembers,
+  type Member,
+  refreshWhisper,
+  type SavedDrop,
+  uploadDrop,
+  whisperAudioUrl,
+} from './lib/api';
+
+const SUBTITLES = [
+  'खाना खाया? · Did you eat?',
+  'जेवलास का? · Kya khaya aaj?',
+  'சாப்பிட்டியா? · Khaya kya?',
+  'Call family with warmth, not guilt.',
+];
+
+const PASSCODE_STORAGE_KEY = 'khaya_passcode';
+
+function formatDaysLabel(days: number | null): string {
+  if (days === null) return 'No call logged yet';
+  if (days === 0) return 'Called today';
+  if (days === 1) return 'Called 1 day ago';
+  return `Called ${days} days ago`;
+}
+
+function languageLabel(code: string): string {
+  const match = SARVAM_LANGUAGES.find((l) => l.code === code);
+  return match ? `${match.nativeName} (${match.code})` : code;
+}
+
+export function App() {
+  const [subtitleIdx, setSubtitleIdx] = useState(0);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [passcodeRequired, setPasscodeRequired] = useState(false);
+  const [passcode, setPasscode] = useState(() => localStorage.getItem(PASSCODE_STORAGE_KEY) ?? '');
+  const [passcodeDraft, setPasscodeDraft] = useState(passcode);
+  const [showPasscodeBox, setShowPasscodeBox] = useState(false);
+
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newRelation, setNewRelation] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newLang, setNewLang] = useState('hi-IN');
+  const [addingMember, setAddingMember] = useState(false);
+
+  const [speechLang, setSpeechLang] = useState('auto');
+  const [whisperLang, setWhisperLang] = useState('');
+  const [isSavingDrop, setIsSavingDrop] = useState(false);
+  const [isRefreshingWhisper, setIsRefreshingWhisper] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const [lastDrop, setLastDrop] = useState<SavedDrop | null>(null);
+  const [audioVersion, setAudioVersion] = useState<number>(() => Date.now());
+  const whisperAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setSubtitleIdx((prev) => (prev + 1) % SUBTITLES.length);
+    }, 3200);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    async function init() {
+      try {
+        const [health, list] = await Promise.all([fetchHealth(), fetchMembers()]);
+        if (!active) return;
+        setPasscodeRequired(health.passcodeRequired);
+        if (health.passcodeRequired && !localStorage.getItem(PASSCODE_STORAGE_KEY)) {
+          setShowPasscodeBox(true);
+        }
+        setMembers(list);
+        if (list.length > 0) setSelectedId(list[0].id);
+      } catch (err) {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Could not connect to API.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    init();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const selectedMember = members.find((m) => m.id === selectedId) ?? null;
+
+  function handlePasscodeSave(e: FormEvent) {
+    e.preventDefault();
+    const clean = passcodeDraft.trim();
+    localStorage.setItem(PASSCODE_STORAGE_KEY, clean);
+    setPasscode(clean);
+    setShowPasscodeBox(false);
+    setActionError(null);
+  }
+
+  function handleApiFailure(err: unknown) {
+    if (err instanceof ApiError && err.status === 401) {
+      setPasscodeRequired(true);
+      setShowPasscodeBox(true);
+    }
+    setActionError(err instanceof Error ? err.message : 'Something went wrong.');
+  }
+
+  async function handleAddContact(e: FormEvent) {
+    e.preventDefault();
+    if (addingMember) return;
+    setActionError(null);
+    setAddingMember(true);
+    try {
+      const created = await createMember(
+        {
+          name: newName,
+          relation: newRelation,
+          phoneNumber: newPhone,
+          preferredLanguage: newLang,
+        },
+        passcode,
+      );
+      setMembers((prev) => [...prev, created]);
+      setSelectedId(created.id);
+      setLastDrop(null);
+      setNewName('');
+      setNewRelation('');
+      setNewPhone('');
+      setShowAddForm(false);
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setAddingMember(false);
+    }
+  }
+
+  async function triggerWhisperRefresh(memberId: string, briefingLang?: string) {
+    setIsRefreshingWhisper(true);
+    try {
+      const refreshed = await refreshWhisper(memberId, briefingLang || undefined, passcode);
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.id === memberId
+            ? {
+                ...m,
+                hasWhisper: true,
+                whisperText: refreshed.whisperText,
+                whisperUpdatedAt: refreshed.updatedAt,
+              }
+            : m,
+        ),
+      );
+      setAudioVersion(refreshed.updatedAt);
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setIsRefreshingWhisper(false);
+    }
+  }
+
+  async function handleSaveClip(clip: RecordedClip): Promise<boolean> {
+    if (!selectedMember) return false;
+    setActionError(null);
+    setIsSavingDrop(true);
+
+    try {
+      const drop = await uploadDrop(
+        {
+          audio: clip.blob,
+          filename: clip.filename,
+          aboutMemberId: selectedMember.id,
+          sourceLang: speechLang,
+        },
+        passcode,
+      );
+      setLastDrop(drop);
+      setIsSavingDrop(false);
+
+      // Fire background whisper synthesis without blocking the "Saved!" response.
+      void triggerWhisperRefresh(selectedMember.id, whisperLang || undefined);
+      return true;
+    } catch (err) {
+      setIsSavingDrop(false);
+      handleApiFailure(err);
+      return false;
+    }
+  }
+
+  async function handlePlayWhisper() {
+    const audioEl = whisperAudioRef.current;
+    if (!audioEl) return;
+    try {
+      if (audioEl.ended) audioEl.currentTime = 0;
+      await audioEl.play();
+    } catch {
+      setActionError('Tap the audio play button below if Safari paused autoplay.');
+    }
+  }
+
+  const highlightedLangs = SARVAM_LANGUAGES.filter((l) => l.highlighted);
+  const otherLangs = SARVAM_LANGUAGES.filter((l) => !l.highlighted);
+
+  return (
+    <div className="min-h-screen bg-[#FAF6EE] px-4 py-6 text-[#1F1A14]">
+      <main className="mx-auto max-w-md space-y-4">
+        <header className="flex items-start justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-[#1F1A14]">Khaana Khaya?</h1>
+            <p className="mt-0.5 text-sm text-[#6B5E4C] transition-opacity">{SUBTITLES[subtitleIdx]}</p>
+          </div>
+          {(passcodeRequired || passcode) && (
+            <button
+              type="button"
+              onClick={() => setShowPasscodeBox((v) => !v)}
+              className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
+            >
+              {passcode ? 'Passcode ✓' : 'Set Passcode'}
+            </button>
+          )}
+        </header>
+
+        {showPasscodeBox && (
+          <form
+            onSubmit={handlePasscodeSave}
+            className="flex items-center gap-2 rounded-xl border border-[#E8DEC8] bg-white p-3"
+          >
+            <input
+              type="password"
+              value={passcodeDraft}
+              onChange={(e) => setPasscodeDraft(e.target.value)}
+              placeholder="Enter circle passcode"
+              className="min-w-0 flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+            />
+            <button
+              type="submit"
+              className="rounded-lg bg-[#B85D19] px-3.5 py-2 text-sm font-semibold text-white"
+            >
+              Save
+            </button>
+          </form>
+        )}
+
+        {loadError && (
+          <div className="rounded-xl border border-[#C83E2B]/30 bg-[#FFF5F3] p-4 text-sm text-[#9B291B]">
+            {loadError}
+          </div>
+        )}
+
+        <section aria-label="Family contacts" className="space-y-2">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            {members.map((m) => {
+              const selected = m.id === selectedId;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedId(m.id);
+                    setLastDrop(null);
+                    setActionError(null);
+                  }}
+                  className={`shrink-0 rounded-full border px-4 py-2 text-sm font-medium transition ${
+                    selected
+                      ? 'border-[#B85D19] bg-[#B85D19] text-white'
+                      : 'border-[#E8DEC8] bg-white text-[#4A3F32]'
+                  }`}
+                >
+                  {m.name}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setShowAddForm((v) => !v)}
+              className="shrink-0 rounded-full border border-dashed border-[#CBBBA0] px-3.5 py-2 text-sm font-medium text-[#6B5E4C]"
+            >
+              {showAddForm ? 'Close' : '+ Add'}
+            </button>
+          </div>
+
+          {showAddForm && (
+            <form
+              onSubmit={handleAddContact}
+              className="space-y-2.5 rounded-2xl border border-[#E8DEC8] bg-white p-4"
+            >
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  required
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="Name (e.g. Papa)"
+                  className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                />
+                <input
+                  required
+                  value={newRelation}
+                  onChange={(e) => setNewRelation(e.target.value)}
+                  placeholder="Relation (e.g. Father)"
+                  className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  required
+                  type="tel"
+                  value={newPhone}
+                  onChange={(e) => setNewPhone(e.target.value)}
+                  placeholder="+91 98..."
+                  className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                />
+                <select
+                  value={newLang}
+                  onChange={(e) => setNewLang(e.target.value)}
+                  className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                >
+                  {SARVAM_LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      {l.label} ({l.nativeName})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="submit"
+                disabled={addingMember}
+                className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+              >
+                {addingMember ? 'Adding...' : 'Add Contact'}
+              </button>
+            </form>
+          )}
+        </section>
+
+        {loading && (
+          <div className="rounded-2xl border border-[#E8DEC8] bg-white p-5 text-sm text-[#6B5E4C]">
+            Loading family circle...
+          </div>
+        )}
+
+        {selectedMember && (
+          <section className="space-y-4 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-semibold text-[#1F1A14]">{selectedMember.name}</h2>
+                <p className="text-xs text-[#6B5E4C]">
+                  {selectedMember.relation} · {languageLabel(selectedMember.preferredLanguage)}
+                </p>
+              </div>
+              <span className="rounded-full bg-[#FAF6EE] px-3 py-1 text-xs font-medium text-[#6B5E4C]">
+                {formatDaysLabel(selectedMember.daysSinceLastCall)}
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { code: 'auto', label: 'Auto' },
+                  ...highlightedLangs.map((l) => ({ code: l.code, label: l.label })),
+                ].map((opt) => (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    onClick={() => setSpeechLang(opt.code)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                      speechLang === opt.code
+                        ? 'border-[#1F1A14] bg-[#1F1A14] text-white'
+                        : 'border-[#E8DEC8] bg-[#FAF6EE] text-[#4A3F32]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+
+                <select
+                  aria-label="More spoken languages"
+                  value={otherLangs.some((l) => l.code === speechLang) ? speechLang : ''}
+                  onChange={(e) => {
+                    if (e.target.value) setSpeechLang(e.target.value);
+                  }}
+                  className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2 py-1.5 text-xs text-[#4A3F32]"
+                >
+                  <option value="">More languages...</option>
+                  {otherLangs.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      {l.label} · {l.nativeName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <VoiceRecorder
+                disabled={!selectedMember}
+                isSaving={isSavingDrop}
+                onSave={handleSaveClip}
+              />
+            </div>
+
+            {actionError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs text-[#9B291B]"
+              >
+                {actionError}
+              </p>
+            )}
+
+            {lastDrop && lastDrop.aboutMemberId === selectedMember.id && (
+              <div className="space-y-1.5 rounded-xl border border-[#2E6F40]/25 bg-[#F2F9F4] p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#2E6F40]">Saved!</span>
+                  <span className="text-[11px] text-[#557A5F]">
+                    {lastDrop.sourceLang}
+                    {lastDrop.usedFallback ? ' · Saaras fallback' : ' · Dictate'}
+                  </span>
+                </div>
+                <p className="text-sm leading-relaxed text-[#1F1A14]">{lastDrop.cleanText}</p>
+                {lastDrop.sourceLang !== 'en-IN' &&
+                  lastDrop.englishCanonicalText &&
+                  lastDrop.englishCanonicalText !== lastDrop.cleanText && (
+                    <p className="text-xs text-[#546258]">
+                      (Translated) {lastDrop.englishCanonicalText}
+                    </p>
+                  )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {selectedMember && (selectedMember.hasWhisper || isRefreshingWhisper) && (
+          <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[#1F1A14]">
+                10s Pre-Call Whisper for {selectedMember.name}
+              </h3>
+              <select
+                aria-label="Whisper playback language"
+                value={whisperLang}
+                onChange={(e) => setWhisperLang(e.target.value)}
+                className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2 py-1 text-xs text-[#4A3F32]"
+              >
+                <option value="">Contact default ({selectedMember.preferredLanguage})</option>
+                {SARVAM_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {isRefreshingWhisper && (
+              <p className="text-xs font-medium text-[#B85D19]">Refreshing whisper audio...</p>
+            )}
+
+            {selectedMember.whisperText && (
+              <p className="text-sm leading-relaxed text-[#3B3227]">{selectedMember.whisperText}</p>
+            )}
+
+            {selectedMember.hasWhisper && (
+              <div className="space-y-2">
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handlePlayWhisper}
+                    className="flex-1 rounded-xl bg-[#1F1A14] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99]"
+                  >
+                    Play 10s Whisper
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRefreshingWhisper}
+                    onClick={() => triggerWhisperRefresh(selectedMember.id, whisperLang || undefined)}
+                    className="rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2.5 text-xs font-medium text-[#4A3F32] disabled:opacity-50"
+                  >
+                    Refresh
+                  </button>
+                </div>
+
+                <audio
+                  ref={whisperAudioRef}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={whisperAudioUrl(selectedMember.id, audioVersion)}
+                  className="w-full"
+                />
+              </div>
+            )}
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}

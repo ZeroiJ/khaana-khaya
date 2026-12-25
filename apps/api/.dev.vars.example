@@ -1,0 +1,3 @@
+SARVAM_API_KEY=your_sarvam_api_key_here
+# Leave blank in local dev to bypass passcode header check, or set a shared secret
+APP_PASSCODE=

@@ -1,0 +1,8 @@
+name = "khaana-khaya-api"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "khaana-khaya-db"
+database_id = "afe73fb6-f4df-43eb-a84b-eff46fb7e45e"
