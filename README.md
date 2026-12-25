@@ -5,7 +5,7 @@
 
 A mobile-first PWA that cures the 45-second *"Khaana khaya? Haan."* freeze on family calls without ever making you read a screen mid-call. Capture `<=25s` Hindi/Hinglish and English voice drops during your day and listen to a pre-cached, timeless 10-second audio whisper right before you dial.
 
-**Current Status (Day 1):** Backend Worker, D1 schema, Sarvam pipelines, and PWA frontend are wired and deployed live; real-human iPhone Safari mic/playback QA and Day-2 features (Chai Sparks, Demo Family seed, Prism Radar) are up next.
+**Current Status (Day 2):** Demo Family seed (`POST /api/demo/seed`), shareable parent Chai Spark flow (`/spark/:token`), recent notes feed, and Whisper-first → `tel:` Call flow are implemented alongside Day-1 recording & whisper playback; Day-3 Prism Radar is next.
 
 ## Architecture
 
@@ -61,9 +61,11 @@ A mobile-first PWA that cures the 45-second *"Khaana khaya? Haan."* freeze on fa
    ```bash
    npx wrangler d1 create khaana-khaya-db
    ```
-2. Apply schema to remote D1:
+2. Apply schema to remote D1 (or apply migration `0002_spark_audio.sql` if upgrading an existing Day-1 DB):
    ```bash
    npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/schema.sql
+   # Existing Day-1 remote D1 upgrade:
+   # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0002_spark_audio.sql
    ```
 3. Set Worker secrets and deploy API:
    ```bash

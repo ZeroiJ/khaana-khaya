@@ -1,14 +1,19 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { SARVAM_LANGUAGES } from '@khaana/shared';
+import { SparkReplyView } from './components/SparkReplyView';
 import { VoiceRecorder, type RecordedClip } from './components/VoiceRecorder';
 import {
   ApiError,
+  type CreatedSpark,
   createMember,
+  createSpark,
   fetchHealth,
+  fetchMemberDrops,
   fetchMembers,
   type Member,
   refreshWhisper,
   type SavedDrop,
+  seedDemoFamily,
   uploadDrop,
   whisperAudioUrl,
 } from './lib/api';
@@ -35,6 +40,14 @@ function languageLabel(code: string): string {
 }
 
 export function App() {
+  const sparkMatch = window.location.pathname.match(/^\/spark\/([^/]+)\/?$/);
+  if (sparkMatch) {
+    return <SparkReplyView token={decodeURIComponent(sparkMatch[1])} />;
+  }
+  return <WingmanApp />;
+}
+
+function WingmanApp() {
   const [subtitleIdx, setSubtitleIdx] = useState(0);
   const [members, setMembers] = useState<Member[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
@@ -52,6 +65,7 @@ export function App() {
   const [newPhone, setNewPhone] = useState('');
   const [newLang, setNewLang] = useState('hi-IN');
   const [addingMember, setAddingMember] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
 
   const [speechLang, setSpeechLang] = useState('auto');
   const [whisperLang, setWhisperLang] = useState('');
@@ -60,8 +74,17 @@ export function App() {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [lastDrop, setLastDrop] = useState<SavedDrop | null>(null);
+  const [recentDrops, setRecentDrops] = useState<SavedDrop[]>([]);
   const [audioVersion, setAudioVersion] = useState<number>(() => Date.now());
   const whisperAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const [preCallStage, setPreCallStage] = useState<'idle' | 'listening' | 'ready'>('idle');
+
+  const [showSparkPanel, setShowSparkPanel] = useState(false);
+  const [customQuestion, setCustomQuestion] = useState('');
+  const [creatingSpark, setCreatingSpark] = useState(false);
+  const [createdSpark, setCreatedSpark] = useState<CreatedSpark | null>(null);
+  const [copiedSpark, setCopiedSpark] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -95,6 +118,24 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!selectedId) {
+      setRecentDrops([]);
+      return;
+    }
+    let active = true;
+    fetchMemberDrops(selectedId)
+      .then((drops) => {
+        if (active) setRecentDrops(drops);
+      })
+      .catch(() => {
+        if (active) setRecentDrops([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedId]);
+
   const selectedMember = members.find((m) => m.id === selectedId) ?? null;
 
   function handlePasscodeSave(e: FormEvent) {
@@ -114,6 +155,39 @@ export function App() {
     setActionError(err instanceof Error ? err.message : 'Something went wrong.');
   }
 
+  function selectMember(id: string) {
+    setSelectedId(id);
+    setLastDrop(null);
+    setActionError(null);
+    setPreCallStage('idle');
+    setCreatedSpark(null);
+    setCustomQuestion('');
+  }
+
+  async function handleLoadDemo() {
+    if (seedingDemo) return;
+    setActionError(null);
+    setSeedingDemo(true);
+    try {
+      await seedDemoFamily(passcode);
+      const list = await fetchMembers();
+      setMembers(list);
+      const target = list.find((m) => m.id === selectedId) ?? list[0] ?? null;
+      if (target) {
+        selectMember(target.id);
+        const drops = await fetchMemberDrops(target.id).catch(() => []);
+        setRecentDrops(drops);
+        if (!target.hasWhisper) {
+          void triggerWhisperRefresh(target.id, whisperLang || undefined);
+        }
+      }
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setSeedingDemo(false);
+    }
+  }
+
   async function handleAddContact(e: FormEvent) {
     e.preventDefault();
     if (addingMember) return;
@@ -130,8 +204,7 @@ export function App() {
         passcode,
       );
       setMembers((prev) => [...prev, created]);
-      setSelectedId(created.id);
-      setLastDrop(null);
+      selectMember(created.id);
       setNewName('');
       setNewRelation('');
       setNewPhone('');
@@ -183,6 +256,7 @@ export function App() {
         passcode,
       );
       setLastDrop(drop);
+      setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
       setIsSavingDrop(false);
 
       // Fire background whisper synthesis without blocking the "Saved!" response.
@@ -206,26 +280,100 @@ export function App() {
     }
   }
 
+  async function handleStartCallFlow() {
+    if (!selectedMember) return;
+    setActionError(null);
+
+    if (!selectedMember.hasWhisper) {
+      setPreCallStage('ready');
+      return;
+    }
+
+    setPreCallStage('listening');
+    const audioEl = whisperAudioRef.current;
+    if (audioEl) {
+      try {
+        audioEl.currentTime = 0;
+        await audioEl.play();
+      } catch {
+        setActionError('Tap Play on the whisper audio below, or press Skip to dial.');
+      }
+    }
+  }
+
+  function handleSkipWhisper() {
+    const audioEl = whisperAudioRef.current;
+    if (audioEl && !audioEl.paused) audioEl.pause();
+    setPreCallStage('ready');
+  }
+
+  async function handleCreateSpark(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedMember || creatingSpark) return;
+    setActionError(null);
+    setCreatingSpark(true);
+    setCopiedSpark(false);
+    try {
+      const spark = await createSpark(
+        {
+          memberId: selectedMember.id,
+          customQuestion: customQuestion.trim() || undefined,
+        },
+        passcode,
+      );
+      setCreatedSpark(spark);
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setCreatingSpark(false);
+    }
+  }
+
+  async function handleCopySparkLink(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedSpark(true);
+    } catch {
+      setActionError('Copy failed — select and copy the link manually.');
+    }
+  }
+
   const highlightedLangs = SARVAM_LANGUAGES.filter((l) => l.highlighted);
   const otherLangs = SARVAM_LANGUAGES.filter((l) => !l.highlighted);
+  const sparkShareUrl = createdSpark ? `${window.location.origin}${createdSpark.sparkPath}` : '';
+  const whatsappHref = createdSpark
+    ? `https://wa.me/?text=${encodeURIComponent(
+        `${createdSpark.questionNative}\n\nReply with a quick voice note: ${sparkShareUrl}`,
+      )}`
+    : '';
 
   return (
     <div className="min-h-screen bg-[#FAF6EE] px-4 py-6 text-[#1F1A14]">
       <main className="mx-auto max-w-md space-y-4">
-        <header className="flex items-start justify-between gap-3">
+        <header className="flex items-start justify-between gap-2">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-[#1F1A14]">Khaana Khaya?</h1>
             <p className="mt-0.5 text-sm text-[#6B5E4C] transition-opacity">{SUBTITLES[subtitleIdx]}</p>
           </div>
-          {(passcodeRequired || passcode) && (
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setShowPasscodeBox((v) => !v)}
-              className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
+              disabled={seedingDemo}
+              onClick={handleLoadDemo}
+              className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#B85D19] disabled:opacity-50"
             >
-              {passcode ? 'Passcode ✓' : 'Set Passcode'}
+              {seedingDemo ? 'Seeding...' : 'Load Demo'}
             </button>
-          )}
+            {(passcodeRequired || passcode) && (
+              <button
+                type="button"
+                onClick={() => setShowPasscodeBox((v) => !v)}
+                className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
+              >
+                {passcode ? 'Passcode ✓' : 'Set Passcode'}
+              </button>
+            )}
+          </div>
         </header>
 
         {showPasscodeBox && (
@@ -263,11 +411,7 @@ export function App() {
                 <button
                   key={m.id}
                   type="button"
-                  onClick={() => {
-                    setSelectedId(m.id);
-                    setLastDrop(null);
-                    setActionError(null);
-                  }}
+                  onClick={() => selectMember(m.id)}
                   className={`shrink-0 rounded-full border px-4 py-2 text-sm font-medium transition ${
                     selected
                       ? 'border-[#B85D19] bg-[#B85D19] text-white'
@@ -360,6 +504,115 @@ export function App() {
               </span>
             </div>
 
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleStartCallFlow}
+                className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99]"
+              >
+                Call {selectedMember.name}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSparkPanel((v) => !v)}
+                className="rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3.5 py-2.5 text-sm font-medium text-[#4A3F32]"
+              >
+                {showSparkPanel ? 'Hide Spark' : 'Send Chai Spark'}
+              </button>
+            </div>
+
+            {preCallStage !== 'idle' && (
+              <div className="space-y-2.5 rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] p-3.5">
+                {preCallStage === 'listening' ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#2E6F40]">
+                      Listening to 10s whisper...
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSkipWhisper}
+                      className="text-xs font-semibold text-[#6B5E4C] underline"
+                    >
+                      Skip
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-[#557A5F]">
+                        {selectedMember.hasWhisper
+                          ? 'Whisper ready — tap to dial'
+                          : 'No whisper audio cached yet — dial anytime'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPreCallStage('idle')}
+                        className="text-xs text-[#6B5E4C]"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <a
+                      href={`tel:${selectedMember.phoneNumber}`}
+                      className="block w-full rounded-xl bg-[#2E6F40] px-4 py-3 text-center text-sm font-semibold text-white"
+                    >
+                      📞 Dial {selectedMember.name} ({selectedMember.phoneNumber})
+                    </a>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showSparkPanel && (
+              <div className="space-y-3 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3.5">
+                <form onSubmit={handleCreateSpark} className="space-y-2">
+                  <input
+                    value={customQuestion}
+                    onChange={(e) => setCustomQuestion(e.target.value)}
+                    placeholder={`Optional question for ${selectedMember.name} (or auto-craft)`}
+                    maxLength={280}
+                    className="w-full rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={creatingSpark}
+                    className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {creatingSpark ? 'Creating Spark Audio...' : 'Generate Chai Spark Link'}
+                  </button>
+                </form>
+
+                {createdSpark && (
+                  <div className="space-y-2 rounded-lg border border-[#E8DEC8] bg-white p-3">
+                    <p className="text-sm font-medium text-[#1F1A14]">
+                      {createdSpark.questionNative}
+                    </p>
+                    {createdSpark.questionEnglish &&
+                      createdSpark.questionEnglish !== createdSpark.questionNative && (
+                        <p className="text-xs text-[#6B5E4C]">{createdSpark.questionEnglish}</p>
+                      )}
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleCopySparkLink(sparkShareUrl)}
+                        className="flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs font-semibold text-[#1F1A14]"
+                      >
+                        {copiedSpark ? 'Copied!' : 'Copy Link'}
+                      </button>
+                      <a
+                        href={whatsappHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 rounded-lg bg-[#2E6F40] px-3 py-2 text-center text-xs font-semibold text-white"
+                      >
+                        Share on WhatsApp
+                      </a>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 {[
@@ -435,7 +688,7 @@ export function App() {
           </section>
         )}
 
-        {selectedMember && (selectedMember.hasWhisper || isRefreshingWhisper) && (
+        {selectedMember && (selectedMember.hasWhisper || selectedMember.whisperText || isRefreshingWhisper) && (
           <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-[#1F1A14]">
@@ -464,7 +717,7 @@ export function App() {
               <p className="text-sm leading-relaxed text-[#3B3227]">{selectedMember.whisperText}</p>
             )}
 
-            {selectedMember.hasWhisper && (
+            {selectedMember.hasWhisper ? (
               <div className="space-y-2">
                 <div className="flex gap-2">
                   <button
@@ -490,10 +743,59 @@ export function App() {
                   playsInline
                   preload="metadata"
                   src={whisperAudioUrl(selectedMember.id, audioVersion)}
+                  onEnded={() => {
+                    if (preCallStage === 'listening') setPreCallStage('ready');
+                  }}
                   className="w-full"
                 />
               </div>
+            ) : (
+              !isRefreshingWhisper && (
+                <button
+                  type="button"
+                  onClick={() => triggerWhisperRefresh(selectedMember.id, whisperLang || undefined)}
+                  className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-4 py-2.5 text-xs font-semibold text-[#1F1A14]"
+                >
+                  Synthesize 10s Whisper Audio
+                </button>
+              )
             )}
+          </section>
+        )}
+
+        {selectedMember && recentDrops.length > 0 && (
+          <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+            <h3 className="text-sm font-semibold text-[#1F1A14]">
+              Recent Notes for {selectedMember.name}
+            </h3>
+            <ul className="space-y-2.5">
+              {recentDrops.slice(0, 3).map((drop) => {
+                const rawDisplay = drop.rawTranscript || drop.cleanText;
+                return (
+                  <li
+                    key={drop.id}
+                    className="space-y-1 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B5E4C]">
+                      <span>{drop.sourceLang}</span>
+                      {drop.kind !== 'note' && (
+                        <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#B85D19]">
+                          {drop.kind === 'chai_spark' ? 'Chai Spark' : drop.kind}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sm leading-relaxed text-[#1F1A14]">{rawDisplay}</p>
+                    {drop.sourceLang !== 'en-IN' &&
+                      drop.englishCanonicalText &&
+                      drop.englishCanonicalText !== rawDisplay && (
+                        <p className="text-xs text-[#6B5E4C]">
+                          (Translated) {drop.englishCanonicalText}
+                        </p>
+                      )}
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         )}
       </main>

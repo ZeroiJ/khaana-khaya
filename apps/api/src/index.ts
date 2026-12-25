@@ -1,19 +1,22 @@
-import { Hono, type MiddlewareHandler } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { daysSinceLastCall, isSupportedLanguageCode, normalizeLanguageCode } from '@khaana/shared';
 import {
   dictateOrTranscribe,
+  generateSparkQuestion,
   generateWhisperScript,
   synthesizeWhisperMp3,
   translateText,
 } from './lib/sarvam.ts';
 import {
   checkRateLimit,
+  isValidSparkToken,
   parseByteRange,
   type RateBucketEntry,
   validateAudioUpload,
   validateMemberInput,
   validateSourceLang,
+  validateSparkCreateInput,
 } from './lib/validation.ts';
 
 export interface Env {
@@ -37,9 +40,21 @@ interface MemberRow {
   whisper_updated_at: number | null;
 }
 
-// shortcut: per-isolate in-memory fixed-window limiter resets on cold start; add Cloudflare WAF rate-limiting rule in prod
-const rateBuckets = new Map<string, RateBucketEntry>();
-const RATE_LIMIT_MAX = 25;
+interface DropRow {
+  id: string;
+  author_id: string;
+  raw_transcript: string;
+  clean_text: string;
+  source_lang: string;
+  english_canonical_text: string;
+  kind: string;
+  created_at: number;
+}
+
+// shortcut: per-isolate in-memory fixed-window limiters reset on cold start; add Cloudflare WAF rate-limiting rules in prod
+const mutationBuckets = new Map<string, RateBucketEntry>();
+const sparkReadBuckets = new Map<string, RateBucketEntry>();
+const sparkReplyBuckets = new Map<string, RateBucketEntry>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
 
 function isAllowedOrigin(origin: string, allowedList?: string): boolean {
@@ -51,6 +66,28 @@ function isAllowedOrigin(origin: string, allowedList?: string): boolean {
   return extras.includes(origin);
 }
 
+function getClientIp(c: Context<{ Bindings: Env }>): string {
+  return (
+    c.req.header('cf-connecting-ip') ??
+    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
+    'local'
+  );
+}
+
+function rateLimitByIp(
+  buckets: Map<string, RateBucketEntry>,
+  limit: number,
+): MiddlewareHandler<{ Bindings: Env }> {
+  return async (c, next) => {
+    const rate = checkRateLimit(buckets, getClientIp(c), limit, RATE_LIMIT_WINDOW_MS);
+    if (!rate.allowed) {
+      c.header('Retry-After', String(rate.retryAfterSec));
+      return c.json({ error: 'Too many requests. Please wait a moment.' }, 429);
+    }
+    await next();
+  };
+}
+
 const guardMutation: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
   const expected = (c.env.APP_PASSCODE ?? '').trim();
   if (expected.length > 0) {
@@ -60,17 +97,7 @@ const guardMutation: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
     }
   }
 
-  const ip =
-    c.req.header('cf-connecting-ip') ??
-    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
-    'local';
-  const rate = checkRateLimit(rateBuckets, ip, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
-  if (!rate.allowed) {
-    c.header('Retry-After', String(rate.retryAfterSec));
-    return c.json({ error: 'Too many requests. Please wait a moment.' }, 429);
-  }
-
-  await next();
+  return rateLimitByIp(mutationBuckets, 25)(c, next);
 };
 
 async function ensureStarterMembers(db: D1Database): Promise<void> {
@@ -131,6 +158,97 @@ function serializeMember(row: MemberRow) {
     whisperText: row.whisper_text ?? null,
     whisperUpdatedAt: row.whisper_updated_at ?? null,
   };
+}
+
+function toUint8Array(raw: unknown): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return new Uint8Array(raw);
+  return null;
+}
+
+function serveMp3WithRange(bytes: Uint8Array, rangeHeader: string | undefined): Response {
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': 'audio/mpeg',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store',
+  };
+
+  if (rangeHeader) {
+    const range = parseByteRange(rangeHeader, bytes.byteLength);
+    if (!range) {
+      return new Response(null, {
+        status: 416,
+        headers: { ...baseHeaders, 'Content-Range': `bytes */${bytes.byteLength}` },
+      });
+    }
+    const slice = bytes.slice(range.start, range.end + 1);
+    return new Response(slice, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        'Content-Length': String(slice.byteLength),
+        'Content-Range': `bytes ${range.start}-${range.end}/${bytes.byteLength}`,
+      },
+    });
+  }
+
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      'Content-Length': String(bytes.byteLength),
+    },
+  });
+}
+
+async function refreshWhisperForMember(
+  db: D1Database,
+  apiKey: string,
+  member: { id: string; name: string; relation: string; preferred_language: string },
+  targetLang: string,
+): Promise<{ whisperText: string; languageCode: string; updatedAt: number } | null> {
+  const { results: drops } = await db
+    .prepare(
+      `SELECT clean_text, english_canonical_text
+       FROM voice_drops
+       WHERE about_member_id = ?
+       ORDER BY created_at DESC
+       LIMIT 5`,
+    )
+    .bind(member.id)
+    .all<{ clean_text: string; english_canonical_text: string }>();
+
+  if (drops.length === 0) return null;
+
+  const englishScript = await generateWhisperScript(apiKey, {
+    memberName: member.name,
+    relation: member.relation,
+    drops: drops.map((d) => ({
+      cleanText: d.clean_text,
+      englishCanonicalText: d.english_canonical_text,
+    })),
+  });
+
+  const whisperText =
+    targetLang === 'en-IN' ? englishScript : await translateText(apiKey, englishScript, targetLang);
+
+  const audioMp3 = await synthesizeWhisperMp3(apiKey, whisperText, targetLang);
+  const updatedAt = Date.now();
+
+  await db
+    .prepare(
+      `INSERT INTO whispers (member_id, whisper_text, audio_mp3, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(member_id) DO UPDATE SET
+         whisper_text = excluded.whisper_text,
+         audio_mp3 = excluded.audio_mp3,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(member.id, whisperText, audioMp3, updatedAt)
+    .run();
+
+  return { whisperText, languageCode: targetLang, updatedAt };
 }
 
 const app = new Hono<{ Bindings: Env }>();
@@ -212,6 +330,183 @@ app.post('/api/members', guardMutation, async (c) => {
     },
     201,
   );
+});
+
+app.post('/api/demo/seed', guardMutation, async (c) => {
+  const now = Date.now();
+  const dayMs = 86_400_000;
+
+  const demoMembers = [
+    {
+      id: 'member-maa',
+      name: 'Maa',
+      relation: 'Mother',
+      phone: '+919820011221',
+      lang: 'hi-IN',
+      lastCalledAt: now - 2 * dayMs,
+      createdAt: now - 10_000,
+    },
+    {
+      id: 'member-dadi',
+      name: 'Dadi',
+      relation: 'Grandmother',
+      phone: '+919820011222',
+      lang: 'mr-IN',
+      lastCalledAt: now - 6 * dayMs,
+      createdAt: now - 9_000,
+    },
+    {
+      id: 'member-papa',
+      name: 'Papa',
+      relation: 'Father',
+      phone: '+919820011223',
+      lang: 'hi-IN',
+      lastCalledAt: now - 4 * dayMs,
+      createdAt: now - 8_000,
+    },
+    {
+      id: 'member-bestie',
+      name: 'Best Friend',
+      relation: 'Friend',
+      phone: '+919820011224',
+      lang: 'en-IN',
+      lastCalledAt: now - 8 * dayMs,
+      createdAt: now - 7_000,
+    },
+  ];
+
+  const demoDrops = [
+    {
+      id: 'demo-drop-maa',
+      memberId: 'member-maa',
+      raw: 'माँ ने नया प्रेशर कुकर मंगवाया था और बालकनी के पौधों के बारे में पूछ रही थीं।',
+      clean: 'माँ ने नया प्रेशर कुकर मंगवाया था और बालकनी के पौधों के बारे में पूछ रही थीं।',
+      lang: 'hi-IN',
+      english: 'Maa asked about getting a new pressure cooker and wanted to talk about the balcony plants.',
+      kind: 'note',
+      createdAt: now - 6 * 3_600_000,
+    },
+    {
+      id: 'demo-drop-dadi',
+      memberId: 'member-dadi',
+      raw: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
+      clean: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
+      lang: 'mr-IN',
+      english: 'Knee has been aching a bit since Tuesday, though I took medicine.',
+      kind: 'note',
+      createdAt: now - 5 * 3_600_000,
+    },
+    {
+      id: 'demo-drop-papa',
+      memberId: 'member-papa',
+      raw: 'Book Friday Pune train tickets for Papa',
+      clean: 'Book Friday Pune train tickets for Papa',
+      lang: 'hi-IN',
+      english: 'Book Friday Pune train tickets for Papa',
+      kind: 'promise',
+      createdAt: now - 4 * 3_600_000,
+    },
+    {
+      id: 'demo-drop-bestie',
+      memberId: 'member-bestie',
+      raw: 'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
+      clean: 'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
+      lang: 'en-IN',
+      english: 'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
+      kind: 'note',
+      createdAt: now - 3 * 3_600_000,
+    },
+  ];
+
+  const demoWhispers = [
+    {
+      memberId: 'member-maa',
+      text: 'माँ से पूछो नया प्रेशर कुकर मिल गया क्या। बालकनी के पौधों का हाल भी सुन लेना।',
+    },
+    {
+      memberId: 'member-dadi',
+      text: 'आजीला गुडघ्याचे दुखणे आणि औषध वेळेवर घेतले का ते प्रेमाने विचारा. त्यांचा आवाज ऐकून त्यांना खूप छान वाटेल.',
+    },
+    {
+      memberId: 'member-papa',
+      text: 'पापा से पुणे ट्रेन टिकट के बारे में बात कर लेना। प्यार से उनका हालचाल भी पूछना।',
+    },
+    {
+      memberId: 'member-bestie',
+      text: 'Ask how the new flat setup is settling in. Check if the Lonavala weekend trek is still on.',
+    },
+  ];
+
+  const statements: D1PreparedStatement[] = [
+    ...demoMembers.map((m) =>
+      c.env.DB.prepare(
+        `INSERT INTO members (id, circle_id, name, relation, phone_number, preferred_language, last_called_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           relation = excluded.relation,
+           phone_number = excluded.phone_number,
+           preferred_language = excluded.preferred_language,
+           last_called_at = excluded.last_called_at`,
+      ).bind(m.id, 'default', m.name, m.relation, m.phone, m.lang, m.lastCalledAt, m.createdAt),
+    ),
+    ...demoDrops.map((d) =>
+      c.env.DB.prepare(
+        `INSERT INTO voice_drops (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           raw_transcript = excluded.raw_transcript,
+           clean_text = excluded.clean_text,
+           source_lang = excluded.source_lang,
+           english_canonical_text = excluded.english_canonical_text,
+           kind = excluded.kind`,
+      ).bind(d.id, 'me', d.memberId, d.raw, d.clean, d.lang, d.english, d.kind, d.createdAt),
+    ),
+    ...demoWhispers.map((w) =>
+      c.env.DB.prepare(
+        `INSERT INTO whispers (member_id, whisper_text, audio_mp3, updated_at)
+         VALUES (?, ?, NULL, ?)
+         ON CONFLICT(member_id) DO UPDATE SET
+           whisper_text = excluded.whisper_text,
+           audio_mp3 = NULL,
+           updated_at = excluded.updated_at`,
+      ).bind(w.memberId, w.text, now),
+    ),
+  ];
+
+  await c.env.DB.batch(statements);
+  return c.json({ ok: true, seededMembers: demoMembers.length });
+});
+
+app.get('/api/members/:id/drops', async (c) => {
+  const memberId = c.req.param('id');
+  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
+    .bind(memberId)
+    .first<{ id: string }>();
+  if (!member) return c.json({ error: 'Member not found.' }, 404);
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, author_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at
+     FROM voice_drops
+     WHERE about_member_id = ?
+     ORDER BY created_at DESC
+     LIMIT 5`,
+  )
+    .bind(memberId)
+    .all<DropRow>();
+
+  return c.json({
+    drops: results.map((d) => ({
+      id: d.id,
+      authorId: d.author_id,
+      rawTranscript: d.raw_transcript,
+      cleanText: d.clean_text,
+      sourceLang: d.source_lang,
+      englishCanonicalText: d.english_canonical_text,
+      kind: d.kind,
+      createdAt: d.created_at,
+    })),
+  });
 });
 
 app.post('/api/drops', guardMutation, async (c) => {
@@ -321,53 +616,14 @@ app.post('/api/members/:id/whisper/refresh', guardMutation, async (c) => {
     targetLang = normalizeLanguageCode(body.briefingLang);
   }
 
-  const { results: drops } = await c.env.DB.prepare(
-    `SELECT clean_text, english_canonical_text
-     FROM voice_drops
-     WHERE about_member_id = ?
-     ORDER BY created_at DESC
-     LIMIT 5`,
-  )
-    .bind(memberId)
-    .all<{ clean_text: string; english_canonical_text: string }>();
-
-  if (drops.length === 0) {
+  const refreshed = await refreshWhisperForMember(c.env.DB, c.env.SARVAM_API_KEY, member, targetLang);
+  if (!refreshed) {
     return c.json({ error: 'Record at least one voice drop for this contact first.' }, 400);
   }
 
-  const englishScript = await generateWhisperScript(c.env.SARVAM_API_KEY, {
-    memberName: member.name,
-    relation: member.relation,
-    drops: drops.map((d) => ({
-      cleanText: d.clean_text,
-      englishCanonicalText: d.english_canonical_text,
-    })),
-  });
-
-  const whisperText =
-    targetLang === 'en-IN'
-      ? englishScript
-      : await translateText(c.env.SARVAM_API_KEY, englishScript, targetLang);
-
-  const audioMp3 = await synthesizeWhisperMp3(c.env.SARVAM_API_KEY, whisperText, targetLang);
-  const updatedAt = Date.now();
-
-  await c.env.DB.prepare(
-    `INSERT INTO whispers (member_id, whisper_text, audio_mp3, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(member_id) DO UPDATE SET
-       whisper_text = excluded.whisper_text,
-       audio_mp3 = excluded.audio_mp3,
-       updated_at = excluded.updated_at`,
-  )
-    .bind(memberId, whisperText, audioMp3, updatedAt)
-    .run();
-
   return c.json({
     ok: true,
-    whisperText,
-    languageCode: targetLang,
-    updatedAt,
+    ...refreshed,
   });
 });
 
@@ -377,57 +633,240 @@ app.get('/api/members/:id/whisper/audio', async (c) => {
     .bind(memberId)
     .first<{ audio_mp3: unknown }>();
 
-  if (!row || row.audio_mp3 == null) {
+  const bytes = row ? toUint8Array(row.audio_mp3) : null;
+  if (!bytes || bytes.byteLength === 0) {
     return c.json({ error: 'No whisper audio cached yet.' }, 404);
   }
 
-  const raw = row.audio_mp3;
-  const bytes =
-    raw instanceof Uint8Array
-      ? raw
-      : raw instanceof ArrayBuffer
-        ? new Uint8Array(raw)
-        : Array.isArray(raw)
-          ? new Uint8Array(raw)
-          : null;
+  return serveMp3WithRange(bytes, c.req.header('Range'));
+});
 
-  if (!bytes || bytes.byteLength === 0) {
-    return c.json({ error: 'Cached whisper audio is empty.' }, 404);
-  }
+app.post('/api/sparks', guardMutation, async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
 
-  const rangeHeader = c.req.header('Range');
-  const baseHeaders: Record<string, string> = {
-    'Content-Type': 'audio/mpeg',
-    'Accept-Ranges': 'bytes',
-    'Cache-Control': 'no-store',
-  };
+  const parsed = validateSparkCreateInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
 
-  if (rangeHeader) {
-    const range = parseByteRange(rangeHeader, bytes.byteLength);
-    if (!range) {
-      return new Response(null, {
-        status: 416,
-        headers: { ...baseHeaders, 'Content-Range': `bytes */${bytes.byteLength}` },
-      });
-    }
-    const slice = bytes.slice(range.start, range.end + 1);
-    return new Response(slice, {
-      status: 206,
-      headers: {
-        ...baseHeaders,
-        'Content-Length': String(slice.byteLength),
-        'Content-Range': `bytes ${range.start}-${range.end}/${bytes.byteLength}`,
-      },
+  const member = await c.env.DB.prepare(
+    'SELECT id, name, relation, preferred_language FROM members WHERE id = ?',
+  )
+    .bind(parsed.data.memberId)
+    .first<{ id: string; name: string; relation: string; preferred_language: string }>();
+
+  if (!member) return c.json({ error: 'Member not found.' }, 404);
+
+  let questionEnglish = parsed.data.customQuestion ?? '';
+  if (!questionEnglish) {
+    const { results: drops } = await c.env.DB.prepare(
+      `SELECT clean_text, english_canonical_text
+       FROM voice_drops
+       WHERE about_member_id = ?
+       ORDER BY created_at DESC
+       LIMIT 5`,
+    )
+      .bind(member.id)
+      .all<{ clean_text: string; english_canonical_text: string }>();
+
+    questionEnglish = await generateSparkQuestion(c.env.SARVAM_API_KEY, {
+      memberName: member.name,
+      relation: member.relation,
+      drops: drops.map((d) => ({
+        cleanText: d.clean_text,
+        englishCanonicalText: d.english_canonical_text,
+      })),
     });
   }
 
-  return new Response(bytes, {
-    status: 200,
-    headers: {
-      ...baseHeaders,
-      'Content-Length': String(bytes.byteLength),
+  const targetLang = normalizeLanguageCode(member.preferred_language);
+  const questionNative =
+    targetLang === 'en-IN'
+      ? questionEnglish
+      : await translateText(c.env.SARVAM_API_KEY, questionEnglish, targetLang);
+
+  const questionAudio = await synthesizeWhisperMp3(c.env.SARVAM_API_KEY, questionNative, targetLang);
+  const id = `spark-${crypto.randomUUID()}`;
+  const token = crypto.randomUUID();
+  const createdAt = Date.now();
+
+  await c.env.DB.prepare(
+    `INSERT INTO sparks (id, member_id, token, question_native, question_english, question_audio, status, reply_drop_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?)`,
+  )
+    .bind(id, member.id, token, questionNative, questionEnglish, questionAudio, createdAt)
+    .run();
+
+  return c.json(
+    {
+      ok: true,
+      token,
+      sparkPath: `/spark/${token}`,
+      questionNative,
+      questionEnglish,
     },
+    201,
+  );
+});
+
+app.get('/api/sparks/:token', rateLimitByIp(sparkReadBuckets, 60), async (c) => {
+  const token = c.req.param('token');
+  if (!isValidSparkToken(token)) return c.json({ error: 'Spark not found.' }, 404);
+
+  const row = await c.env.DB.prepare(
+    `SELECT s.question_native, s.question_english, s.status, m.name AS member_name, m.preferred_language AS language
+     FROM sparks s
+     JOIN members m ON m.id = s.member_id
+     WHERE s.token = ?`,
+  )
+    .bind(token)
+    .first<{
+      question_native: string;
+      question_english: string;
+      status: string;
+      member_name: string;
+      language: string;
+    }>();
+
+  if (!row) return c.json({ error: 'Spark not found.' }, 404);
+
+  return c.json({
+    memberName: row.member_name,
+    language: row.language,
+    questionNative: row.question_native,
+    questionEnglish: row.question_english,
+    status: row.status,
   });
+});
+
+app.get('/api/sparks/:token/audio', rateLimitByIp(sparkReadBuckets, 60), async (c) => {
+  const token = c.req.param('token');
+  if (!isValidSparkToken(token)) return c.json({ error: 'Spark audio not found.' }, 404);
+
+  const row = await c.env.DB.prepare('SELECT question_audio FROM sparks WHERE token = ?')
+    .bind(token)
+    .first<{ question_audio: unknown }>();
+
+  const bytes = row ? toUint8Array(row.question_audio) : null;
+  if (!bytes || bytes.byteLength === 0) {
+    return c.json({ error: 'Spark audio not found.' }, 404);
+  }
+
+  return serveMp3WithRange(bytes, c.req.header('Range'));
+});
+
+app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async (c) => {
+  const token = c.req.param('token');
+  if (!isValidSparkToken(token)) return c.json({ error: 'Spark not found.' }, 404);
+
+  const spark = await c.env.DB.prepare(
+    `SELECT s.id, s.member_id, s.status, m.name, m.relation, m.preferred_language
+     FROM sparks s
+     JOIN members m ON m.id = s.member_id
+     WHERE s.token = ?`,
+  )
+    .bind(token)
+    .first<{
+      id: string;
+      member_id: string;
+      status: string;
+      name: string;
+      relation: string;
+      preferred_language: string;
+    }>();
+
+  if (!spark) return c.json({ error: 'Spark not found.' }, 404);
+  if (spark.status !== 'pending') {
+    return c.json({ error: 'This Chai Spark has already been answered.' }, 409);
+  }
+
+  const form = await c.req.formData().catch(() => null);
+  if (!form) return c.json({ error: 'Expected multipart/form-data.' }, 400);
+
+  const audioCheck = validateAudioUpload(form.get('audio'));
+  if (!audioCheck.ok) return c.json({ error: audioCheck.error }, 400);
+
+  const stt = await dictateOrTranscribe(
+    c.env.SARVAM_API_KEY,
+    audioCheck.file,
+    audioCheck.filename,
+    spark.preferred_language,
+  );
+  if (!stt.cleanText) {
+    return c.json({ error: 'No speech detected in reply. Please try speaking again.' }, 422);
+  }
+
+  let englishCanonicalText = stt.cleanText;
+  if (stt.sourceLang !== 'en-IN') {
+    try {
+      englishCanonicalText = await translateText(c.env.SARVAM_API_KEY, stt.cleanText, 'en-IN');
+    } catch (err) {
+      console.warn('Mayura canonical translation failed for spark reply:', err);
+    }
+  }
+
+  const dropId = `drop-${crypto.randomUUID()}`;
+  const createdAt = Date.now();
+
+  const lockResult = await c.env.DB.prepare(
+    "UPDATE sparks SET status = 'answered', reply_drop_id = ? WHERE id = ? AND status = 'pending'",
+  )
+    .bind(dropId, spark.id)
+    .run();
+
+  if ((lockResult.meta?.changes ?? 0) === 0) {
+    return c.json({ error: 'This Chai Spark has already been answered.' }, 409);
+  }
+
+  await c.env.DB.prepare(
+    `INSERT INTO voice_drops
+     (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'chai_spark', ?)`,
+  )
+    .bind(
+      dropId,
+      spark.member_id,
+      spark.member_id,
+      stt.rawTranscript,
+      stt.cleanText,
+      stt.sourceLang,
+      englishCanonicalText,
+      createdAt,
+    )
+    .run();
+
+  const bgRefresh = refreshWhisperForMember(
+    c.env.DB,
+    c.env.SARVAM_API_KEY,
+    {
+      id: spark.member_id,
+      name: spark.name,
+      relation: spark.relation,
+      preferred_language: spark.preferred_language,
+    },
+    normalizeLanguageCode(spark.preferred_language),
+  ).catch((err) => console.error('Background spark whisper refresh failed:', err));
+
+  try {
+    c.executionCtx.waitUntil(bgRefresh);
+  } catch {
+    void bgRefresh;
+  }
+
+  return c.json(
+    {
+      ok: true,
+      status: 'answered',
+      drop: {
+        id: dropId,
+        rawTranscript: stt.rawTranscript,
+        cleanText: stt.cleanText,
+        sourceLang: stt.sourceLang,
+        englishCanonicalText,
+        createdAt,
+      },
+    },
+    201,
+  );
 });
 
 app.onError((err, c) => {

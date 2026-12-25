@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0] - 2026-12-25 (Day 2 — Chai Spark, Demo Family Seed & Whisper-First Call)
+
+### Added & Changed
+- **Schema & Shared Audio Range Helper (`apps/api/schema.sql`, `apps/api/migrations/0002_spark_audio.sql`, `apps/api/src/index.ts`):**
+  - Added `question_audio BLOB` to `sparks` in `schema.sql` plus incremental migration `0002_spark_audio.sql` for existing remote D1 databases.
+  - Extracted shared `serveMp3WithRange`, `toUint8Array`, and `refreshWhisperForMember` helpers for whisper & spark MP3 playback with iOS Safari `206` `Range` support.
+- **Demo Family Seed & Recent Drops (`POST /api/demo/seed`, `GET /api/members/:id/drops`):**
+  - Seeded 4 Indian family/friend profiles (*Maa*, *Dadi* in `mr-IN`, *Papa*, *Best Friend*) with realistic `+91` numbers, staggered `last_called_at`, sample drops (including Dadi's Marathi knee drop and Papa's Pune train ticket promise), and timeless `whisper_text` in 1 D1 batch without chaining Sarvam calls.
+- **Chai Spark Flow (`apps/api/src/lib/sarvam.ts`, `apps/api/src/index.ts`, `apps/web/src/components/SparkReplyView.tsx`):**
+  - Added `generateSparkQuestion` (`sarvam-105b-conversations`, `max_tokens: 140`), `POST /api/sparks`, public IP-rate-limited `GET /api/sparks/:token` & `/audio`, and atomic single-reply `POST /api/sparks/:token/reply` (`status === 'pending'` check + background `waitUntil` whisper refresh).
+  - Built `/spark/:token` elder-friendly reply page in `App.tsx` + `SparkReplyView.tsx` and added `navigateFallbackDenylist: [/^\/api\//]` to `vite.config.ts` Workbox config.
+- **Wingman UI (`apps/web/src/App.tsx`, `apps/web/src/lib/api.ts`):**
+  - Added **Load Demo**, **Call `{Name}`** (plays pre-cached 10s whisper first with Skip, then reveals `tel:` dial button), **Send Chai Spark** (native question preview + Copy Link + WhatsApp share), and **Recent Notes** showing raw text + `(Translated)` English line.
+
 ## [0.1.0] - 2026-12-25 (Day 1 MVP — Sujal)
 
 Shipped the end-to-end Day-1 vertical slice for **Khaana Khaya?** (`Khaya?`): record a `<=25s` Hindi/Hinglish or English voice note, fast-save it with instant transcription, generate a timeless 2-sentence whisper in the background, and play cached MP3 audio.

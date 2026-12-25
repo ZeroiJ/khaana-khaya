@@ -148,3 +148,38 @@ export function checkRateLimit(
   current.count += 1;
   return { allowed: true, retryAfterSec: 0 };
 }
+
+export interface SparkCreateInput {
+  memberId: string;
+  customQuestion?: string;
+}
+
+export function validateSparkCreateInput(
+  raw: Record<string, unknown>,
+): { ok: true; data: SparkCreateInput } | { ok: false; error: string } {
+  const memberId = typeof raw.memberId === 'string' ? raw.memberId.trim() : '';
+  if (!memberId || memberId.length > 80) {
+    return { ok: false, error: 'memberId is required.' };
+  }
+
+  if (raw.customQuestion !== undefined && raw.customQuestion !== null) {
+    if (typeof raw.customQuestion !== 'string') {
+      return { ok: false, error: 'customQuestion must be text.' };
+    }
+    const trimmed = raw.customQuestion.trim();
+    if (trimmed.length > 280) {
+      return { ok: false, error: 'customQuestion must be 280 characters or fewer.' };
+    }
+    return {
+      ok: true,
+      data: trimmed ? { memberId, customQuestion: trimmed } : { memberId },
+    };
+  }
+
+  return { ok: true, data: { memberId } };
+}
+
+export function isValidSparkToken(token: string | undefined): boolean {
+  return typeof token === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(token);
+}
+

@@ -1,7 +1,7 @@
 # Khaana Khaya? — Team Execution & Task Split (Sujal & Archi)
 
 > **Track:** Resolution 06 · *Call Family More*
-> **Product:** **Khaana Khaya?** *(Primary: Call Wingman · Day-4 Optional Pick: Adda OR Voice Cloning)*
+> **Team Name:** `ChaiStack` *(use this exact spelling on every `#uForm` & submission)* · **Product:** **Khaana Khaya?** *(Primary: Call Wingman · Day-4 Optional Pick: Adda OR Voice Cloning)*
 > **Stack:** React + Vite + Tailwind + PWA (Cloudflare Pages) · Hono TypeScript (Cloudflare Workers) · Cloudflare D1
 > **Window:** **Dec 25, 7:25 PM IST → Dec 29, 8:00 PM IST Target Submit** *(Hard close: Dec 30, 12:00 AM IST)*
 

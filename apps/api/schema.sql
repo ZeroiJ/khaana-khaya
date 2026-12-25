@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS sparks (
   token TEXT UNIQUE NOT NULL,
   question_native TEXT NOT NULL,
   question_english TEXT NOT NULL,
+  question_audio BLOB,
   status TEXT NOT NULL,
   reply_drop_id TEXT,
   created_at INTEGER NOT NULL

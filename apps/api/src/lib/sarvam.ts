@@ -160,12 +160,48 @@ export interface WhisperDropInput {
   englishCanonicalText: string;
 }
 
-function cleanWhisperText(raw: string): string {
+function cleanChatText(raw: string): string {
   return raw
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/[*_`#"]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+async function callSarvamChat(
+  apiKey: string,
+  systemPrompt: string,
+  userPrompt: string,
+  opts: { maxTokens: number; temperature: number; maxChars: number; emptyError: string },
+): Promise<string> {
+  const res = await fetch(`${SARVAM_BASE}/v2/chat/completions`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders(apiKey),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'sarvam-105b-conversations',
+      temperature: opts.temperature,
+      max_tokens: opts.maxTokens,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    throw new SarvamApiError('/v2/chat/completions', res.status, await res.text());
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const cleaned = cleanChatText(data.choices?.[0]?.message?.content ?? '');
+  if (!cleaned) {
+    throw new Error(opts.emptyError);
+  }
+  return cleaned.slice(0, opts.maxChars);
 }
 
 export async function generateWhisperScript(
@@ -177,46 +213,53 @@ export async function generateWhisperScript(
     .map((d, idx) => `${idx + 1}. ${d.englishCanonicalText || d.cleanText}`)
     .join('\n');
 
-  const res = await fetch(`${SARVAM_BASE}/v2/chat/completions`, {
-    method: 'POST',
-    headers: {
-      ...authHeaders(apiKey),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: 'sarvam-105b-conversations',
+  return callSarvamChat(
+    apiKey,
+    'You write a 10-second pre-call voice whisper for a family member. ' +
+      'Output exactly 2 warm, natural spoken sentences (25 words max total), plain text only, no markdown or emojis. ' +
+      'NEVER include relative time phrases like today, yesterday, last week, recently, or day counts because the audio is cached for future days.',
+    `Person: ${opts.memberName} (${opts.relation})\n` +
+      `Recent notes about them:\n${notes}\n\n` +
+      'Write the timeless 2-sentence spoken reminder:',
+    {
+      maxTokens: 220,
       temperature: 0.4,
-      max_tokens: 220,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You write a 10-second pre-call voice whisper for a family member. ' +
-            'Output exactly 2 warm, natural spoken sentences (25 words max total), plain text only, no markdown or emojis. ' +
-            'NEVER include relative time phrases like today, yesterday, last week, recently, or day counts because the audio is cached for future days.',
-        },
-        {
-          role: 'user',
-          content:
-            `Person: ${opts.memberName} (${opts.relation})\n` +
-            `Recent notes about them:\n${notes}\n\n` +
-            `Write the timeless 2-sentence spoken reminder:`,
-        },
-      ],
-    }),
-  });
-  if (!res.ok) {
-    throw new SarvamApiError('/v2/chat/completions', res.status, await res.text());
-  }
+      maxChars: 400,
+      emptyError: 'Sarvam 105B returned an empty whisper script.',
+    },
+  );
+}
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const cleaned = cleanWhisperText(data.choices?.[0]?.message?.content ?? '');
-  if (!cleaned) {
-    throw new Error('Sarvam 105B returned an empty whisper script.');
+export async function generateSparkQuestion(
+  apiKey: string,
+  opts: { memberName: string; relation: string; drops: WhisperDropInput[] },
+): Promise<string> {
+  const notes = opts.drops
+    .slice(0, 5)
+    .map((d, idx) => `${idx + 1}. ${d.englishCanonicalText || d.cleanText}`)
+    .join('\n');
+
+  const fallbackDefault = `What is one small moment or good meal you enjoyed this week, ${opts.memberName}?`;
+  try {
+    const question = await callSarvamChat(
+      apiKey,
+      'You write a single warm family story prompt ("Chai Spark") to send to an elder or loved one for a quick voice reply. ' +
+        'Output exactly 1 warm, conversational sentence (180 characters max), plain text only, no markdown, quotes, or emojis.',
+      notes
+        ? `Person: ${opts.memberName} (${opts.relation})\nRecent context:\n${notes}\n\nWrite 1 gentle question they would enjoy answering in a 20-second voice note:`
+        : `Person: ${opts.memberName} (${opts.relation})\nNo recent notes yet.\n\nWrite 1 warm everyday question about food, health, or a favorite memory they can answer in 20 seconds:`,
+      {
+        maxTokens: 140,
+        temperature: 0.5,
+        maxChars: 180,
+        emptyError: 'Sarvam 105B returned an empty spark question.',
+      },
+    );
+    return question || fallbackDefault.slice(0, 180);
+  } catch (err) {
+    console.warn('Spark question generation failed, using fallback:', err);
+    return fallbackDefault.slice(0, 180);
   }
-  return cleaned.slice(0, 400);
 }
 
 export async function synthesizeWhisperMp3(

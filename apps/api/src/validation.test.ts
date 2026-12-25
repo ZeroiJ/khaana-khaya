@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkRateLimit,
+  isValidSparkToken,
   MAX_AUDIO_BYTES,
   parseByteRange,
   type RateBucketEntry,
   validateAudioUpload,
   validateMemberInput,
   validateSourceLang,
+  validateSparkCreateInput,
 } from './lib/validation.ts';
 
 test('validateMemberInput enforces required fields and normalizes Odia', () => {
@@ -74,4 +76,33 @@ test('checkRateLimit enforces fixed-window limits and resets after window', () =
   assert.ok(blocked.retryAfterSec >= 57);
 
   assert.equal(checkRateLimit(buckets, '1.2.3.4', 2, 60_000, t0 + 60_001).allowed, true);
+});
+
+test('validateSparkCreateInput validates memberId and customQuestion bounds', () => {
+  assert.equal(validateSparkCreateInput({}).ok, false);
+  assert.equal(validateSparkCreateInput({ memberId: '   ' }).ok, false);
+
+  const tooLong = 'x'.repeat(281);
+  assert.equal(validateSparkCreateInput({ memberId: 'member-maa', customQuestion: tooLong }).ok, false);
+
+  const blankCustom = validateSparkCreateInput({ memberId: 'member-maa', customQuestion: '   ' });
+  assert.equal(blankCustom.ok, true);
+  if (blankCustom.ok) assert.equal(blankCustom.data.customQuestion, undefined);
+
+  const valid = validateSparkCreateInput({
+    memberId: ' member-dadi ',
+    customQuestion: ' How is your knee feeling today? ',
+  });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.data.memberId, 'member-dadi');
+    assert.equal(valid.data.customQuestion, 'How is your knee feeling today?');
+  }
+});
+
+test('isValidSparkToken enforces URL-safe high-entropy tokens', () => {
+  assert.equal(isValidSparkToken(undefined), false);
+  assert.equal(isValidSparkToken('short'), false);
+  assert.equal(isValidSparkToken('bad/token/with/slashes'), false);
+  assert.equal(isValidSparkToken(crypto.randomUUID()), true);
 });
