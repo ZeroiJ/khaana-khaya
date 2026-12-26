@@ -14,6 +14,8 @@ import {
   parseByteRange,
   type RateBucketEntry,
   validateAudioUpload,
+  validateCallDropSession,
+  validateCallStartInput,
   validateMemberInput,
   validateSourceLang,
   validateSparkCreateInput,
@@ -249,6 +251,85 @@ async function refreshWhisperForMember(
     .run();
 
   return { whisperText, languageCode: targetLang, updatedAt };
+}
+
+function scheduleWhisperRefresh(
+  c: Context<{ Bindings: Env }>,
+  member: { id: string; name: string; relation: string; preferred_language: string },
+) {
+  const bgRefresh = refreshWhisperForMember(
+    c.env.DB,
+    c.env.SARVAM_API_KEY,
+    member,
+    normalizeLanguageCode(member.preferred_language),
+  ).catch((err) => console.error('Background whisper refresh failed:', err));
+
+  try {
+    c.executionCtx.waitUntil(bgRefresh);
+  } catch {
+    void bgRefresh;
+  }
+}
+
+async function transcribeAndTranslateClip(
+  apiKey: string,
+  file: Blob,
+  filename: string,
+  requestedLang: string,
+) {
+  const stt = await dictateOrTranscribe(apiKey, file, filename, requestedLang);
+  if (!stt.cleanText) return null;
+
+  let englishCanonicalText = stt.cleanText;
+  if (stt.sourceLang !== 'en-IN') {
+    try {
+      englishCanonicalText = await translateText(apiKey, stt.cleanText, 'en-IN');
+    } catch (err) {
+      console.warn('Mayura canonical translation failed, keeping cleanText:', err);
+    }
+  }
+
+  return {
+    rawTranscript: stt.rawTranscript,
+    cleanText: stt.cleanText,
+    sourceLang: stt.sourceLang,
+    englishCanonicalText,
+    usedFallback: stt.usedFallback,
+  };
+}
+
+async function insertVoiceDrop(
+  db: D1Database,
+  params: {
+    id: string;
+    authorId: string;
+    aboutMemberId: string;
+    rawTranscript: string;
+    cleanText: string;
+    sourceLang: string;
+    englishCanonicalText: string;
+    kind: string;
+    createdAt: number;
+  },
+) {
+  await db
+    .prepare(
+      `INSERT INTO voice_drops
+       (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      params.id,
+      params.authorId,
+      params.aboutMemberId,
+      params.rawTranscript,
+      params.cleanText,
+      params.sourceLang,
+      params.englishCanonicalText,
+      params.kind,
+      params.createdAt,
+    )
+    .run();
 }
 
 const app = new Hono<{ Bindings: Env }>();
@@ -530,6 +611,8 @@ app.post('/api/drops', guardMutation, async (c) => {
 
   const kindRaw = form.get('kind');
   const kind = typeof kindRaw === 'string' && kindRaw.trim() ? kindRaw.trim().slice(0, 32) : 'note';
+  const callSessionRaw = form.get('callSessionId');
+  const callSessionId = typeof callSessionRaw === 'string' ? callSessionRaw.trim() : '';
 
   const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
     .bind(aboutMemberId)
@@ -538,44 +621,43 @@ app.post('/api/drops', guardMutation, async (c) => {
     return c.json({ error: 'Member not found.' }, 404);
   }
 
-  const stt = await dictateOrTranscribe(
+  if (kind === 'call_capture') {
+    const sessionRow = callSessionId
+      ? await c.env.DB.prepare('SELECT member_id, status FROM call_sessions WHERE id = ?')
+          .bind(callSessionId)
+          .first<{ member_id: string; status: string }>()
+      : null;
+    const sessionCheck = validateCallDropSession({
+      kind,
+      callSessionId,
+      session: sessionRow,
+      aboutMemberId,
+    });
+    if (!sessionCheck.ok) {
+      return c.json({ error: sessionCheck.error }, sessionCheck.status);
+    }
+  }
+
+  const dropData = await transcribeAndTranslateClip(
     c.env.SARVAM_API_KEY,
     audioCheck.file,
     audioCheck.filename,
     sourceLang,
   );
-  if (!stt.cleanText) {
+  if (!dropData) {
     return c.json({ error: 'No speech detected in audio clip. Please try again.' }, 422);
-  }
-
-  let englishCanonicalText = stt.cleanText;
-  if (stt.sourceLang !== 'en-IN') {
-    try {
-      englishCanonicalText = await translateText(c.env.SARVAM_API_KEY, stt.cleanText, 'en-IN');
-    } catch (err) {
-      console.warn('Mayura canonical translation failed, keeping cleanText:', err);
-    }
   }
 
   const id = `drop-${crypto.randomUUID()}`;
   const createdAt = Date.now();
-  await c.env.DB.prepare(
-    `INSERT INTO voice_drops
-     (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      id,
-      'me',
-      aboutMemberId,
-      stt.rawTranscript,
-      stt.cleanText,
-      stt.sourceLang,
-      englishCanonicalText,
-      kind,
-      createdAt,
-    )
-    .run();
+  await insertVoiceDrop(c.env.DB, {
+    id,
+    authorId: 'me',
+    aboutMemberId,
+    ...dropData,
+    kind,
+    createdAt,
+  });
 
   return c.json(
     {
@@ -584,17 +666,219 @@ app.post('/api/drops', guardMutation, async (c) => {
         id,
         authorId: 'me',
         aboutMemberId,
-        rawTranscript: stt.rawTranscript,
-        cleanText: stt.cleanText,
-        sourceLang: stt.sourceLang,
-        englishCanonicalText,
+        ...dropData,
         kind,
         createdAt,
-        usedFallback: stt.usedFallback,
       },
     },
     201,
   );
+});
+
+app.post('/api/calls/start', guardMutation, async (c) => {
+  await ensureStarterMembers(c.env.DB);
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateCallStartInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
+    .bind(parsed.memberId)
+    .first<{ id: string }>();
+  if (!member) {
+    return c.json({ error: 'Registered contact not found.' }, 404);
+  }
+
+  const id = `call-${crypto.randomUUID()}`;
+  const startedAt = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO call_sessions (id, member_id, status, started_at, ended_at)
+     VALUES (?, ?, 'active', ?, NULL)`,
+  )
+    .bind(id, member.id, startedAt)
+    .run();
+
+  return c.json(
+    {
+      ok: true,
+      session: {
+        id,
+        memberId: member.id,
+        status: 'active',
+        startedAt,
+      },
+    },
+    201,
+  );
+});
+
+app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
+  const sessionId = c.req.param('sessionId').trim();
+  if (!sessionId) return c.json({ error: 'Invalid session ID.' }, 400);
+
+  const session = await c.env.DB.prepare(
+    `SELECT cs.id, cs.member_id, cs.status, cs.started_at, m.name, m.relation, m.preferred_language
+     FROM call_sessions cs
+     JOIN members m ON m.id = cs.member_id
+     WHERE cs.id = ?`,
+  )
+    .bind(sessionId)
+    .first<{
+      id: string;
+      member_id: string;
+      status: string;
+      started_at: number;
+      name: string;
+      relation: string;
+      preferred_language: string;
+    }>();
+
+  if (!session) return c.json({ error: 'Call session not found.' }, 404);
+
+  const contentType = (c.req.header('Content-Type') ?? '').toLowerCase();
+  let audioFile: Blob | null = null;
+  let audioFilename = 'clip.webm';
+  let sourceLang = 'auto';
+  let notes = '';
+
+  if (contentType.includes('multipart/form-data')) {
+    const form = await c.req.formData().catch(() => null);
+    if (!form) return c.json({ error: 'Expected valid multipart/form-data.' }, 400);
+
+    const rawAudio = form.get('audio');
+    if (rawAudio !== null) {
+      const audioCheck = validateAudioUpload(rawAudio);
+      if (!audioCheck.ok) return c.json({ error: audioCheck.error }, 400);
+      audioFile = audioCheck.file;
+      audioFilename = audioCheck.filename;
+    }
+
+    const parsedLang = validateSourceLang(form.get('sourceLang'));
+    if (!parsedLang) return c.json({ error: 'Unsupported sourceLang.' }, 400);
+    sourceLang = parsedLang;
+
+    const rawNotes = form.get('notes');
+    if (typeof rawNotes === 'string') notes = rawNotes.trim().slice(0, 1000);
+  } else if (contentType.includes('application/json')) {
+    const body = (await c.req.json().catch(() => null)) as { notes?: unknown } | null;
+    if (body && typeof body.notes === 'string') {
+      notes = body.notes.trim().slice(0, 1000);
+    }
+  }
+
+  let savedDrop: {
+    id: string;
+    authorId: string;
+    aboutMemberId: string;
+    rawTranscript: string;
+    cleanText: string;
+    sourceLang: string;
+    englishCanonicalText: string;
+    kind: string;
+    createdAt: number;
+    usedFallback?: boolean;
+  } | null = null;
+
+  const now = Date.now();
+  if (audioFile) {
+    const dropData = await transcribeAndTranslateClip(
+      c.env.SARVAM_API_KEY,
+      audioFile,
+      audioFilename,
+      sourceLang,
+    );
+    if (!dropData) {
+      return c.json({ error: 'No speech detected in debrief audio.' }, 422);
+    }
+    const id = `drop-${crypto.randomUUID()}`;
+    await insertVoiceDrop(c.env.DB, {
+      id,
+      authorId: 'me',
+      aboutMemberId: session.member_id,
+      ...dropData,
+      kind: 'debrief',
+      createdAt: now,
+    });
+    savedDrop = {
+      id,
+      authorId: 'me',
+      aboutMemberId: session.member_id,
+      ...dropData,
+      kind: 'debrief',
+      createdAt: now,
+    };
+  } else if (notes) {
+    let englishCanonicalText = notes;
+    try {
+      englishCanonicalText = await translateText(c.env.SARVAM_API_KEY, notes, 'en-IN');
+    } catch (err) {
+      console.warn('Mayura canonical translation failed for text debrief:', err);
+    }
+    const detectedLang =
+      englishCanonicalText !== notes
+        ? normalizeLanguageCode(session.preferred_language)
+        : 'en-IN';
+    const id = `drop-${crypto.randomUUID()}`;
+    await insertVoiceDrop(c.env.DB, {
+      id,
+      authorId: 'me',
+      aboutMemberId: session.member_id,
+      rawTranscript: notes,
+      cleanText: notes,
+      sourceLang: detectedLang,
+      englishCanonicalText,
+      kind: 'debrief',
+      createdAt: now,
+    });
+    savedDrop = {
+      id,
+      authorId: 'me',
+      aboutMemberId: session.member_id,
+      rawTranscript: notes,
+      cleanText: notes,
+      sourceLang: detectedLang,
+      englishCanonicalText,
+      kind: 'debrief',
+      createdAt: now,
+    };
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE call_sessions SET status = 'ended', ended_at = COALESCE(ended_at, ?) WHERE id = ?`,
+    ).bind(now, session.id),
+    c.env.DB.prepare('UPDATE members SET last_called_at = ? WHERE id = ?').bind(
+      now,
+      session.member_id,
+    ),
+  ]);
+
+  const hasCapturedDrops = savedDrop
+    ? true
+    : Boolean(
+        await c.env.DB.prepare(
+          `SELECT id FROM voice_drops WHERE about_member_id = ? AND kind = 'call_capture' AND created_at >= ? LIMIT 1`,
+        )
+          .bind(session.member_id, session.started_at)
+          .first<{ id: string }>(),
+      );
+
+  if (hasCapturedDrops) {
+    scheduleWhisperRefresh(c, {
+      id: session.member_id,
+      name: session.name,
+      relation: session.relation,
+      preferred_language: session.preferred_language,
+    });
+  }
+
+  return c.json({
+    ok: true,
+    memberId: session.member_id,
+    lastCalledAt: now,
+    ...(savedDrop ? { drop: savedDrop } : {}),
+  });
 });
 
 app.post('/api/members/:id/whisper/refresh', guardMutation, async (c) => {
@@ -785,23 +1069,14 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
   const audioCheck = validateAudioUpload(form.get('audio'));
   if (!audioCheck.ok) return c.json({ error: audioCheck.error }, 400);
 
-  const stt = await dictateOrTranscribe(
+  const dropData = await transcribeAndTranslateClip(
     c.env.SARVAM_API_KEY,
     audioCheck.file,
     audioCheck.filename,
     spark.preferred_language,
   );
-  if (!stt.cleanText) {
+  if (!dropData) {
     return c.json({ error: 'No speech detected in reply. Please try speaking again.' }, 422);
-  }
-
-  let englishCanonicalText = stt.cleanText;
-  if (stt.sourceLang !== 'en-IN') {
-    try {
-      englishCanonicalText = await translateText(c.env.SARVAM_API_KEY, stt.cleanText, 'en-IN');
-    } catch (err) {
-      console.warn('Mayura canonical translation failed for spark reply:', err);
-    }
   }
 
   const dropId = `drop-${crypto.randomUUID()}`;
@@ -817,40 +1092,21 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
     return c.json({ error: 'This Chai Spark has already been answered.' }, 409);
   }
 
-  await c.env.DB.prepare(
-    `INSERT INTO voice_drops
-     (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'chai_spark', ?)`,
-  )
-    .bind(
-      dropId,
-      spark.member_id,
-      spark.member_id,
-      stt.rawTranscript,
-      stt.cleanText,
-      stt.sourceLang,
-      englishCanonicalText,
-      createdAt,
-    )
-    .run();
+  await insertVoiceDrop(c.env.DB, {
+    id: dropId,
+    authorId: spark.member_id,
+    aboutMemberId: spark.member_id,
+    ...dropData,
+    kind: 'chai_spark',
+    createdAt,
+  });
 
-  const bgRefresh = refreshWhisperForMember(
-    c.env.DB,
-    c.env.SARVAM_API_KEY,
-    {
-      id: spark.member_id,
-      name: spark.name,
-      relation: spark.relation,
-      preferred_language: spark.preferred_language,
-    },
-    normalizeLanguageCode(spark.preferred_language),
-  ).catch((err) => console.error('Background spark whisper refresh failed:', err));
-
-  try {
-    c.executionCtx.waitUntil(bgRefresh);
-  } catch {
-    void bgRefresh;
-  }
+  scheduleWhisperRefresh(c, {
+    id: spark.member_id,
+    name: spark.name,
+    relation: spark.relation,
+    preferred_language: spark.preferred_language,
+  });
 
   return c.json(
     {
@@ -858,10 +1114,10 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
       status: 'answered',
       drop: {
         id: dropId,
-        rawTranscript: stt.rawTranscript,
-        cleanText: stt.cleanText,
-        sourceLang: stt.sourceLang,
-        englishCanonicalText,
+        rawTranscript: dropData.rawTranscript,
+        cleanText: dropData.cleanText,
+        sourceLang: dropData.sourceLang,
+        englishCanonicalText: dropData.englishCanonicalText,
         createdAt,
       },
     },

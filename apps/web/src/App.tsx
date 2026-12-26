@@ -1,9 +1,11 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { SARVAM_LANGUAGES } from '@khaana/shared';
+import { CallSessionBar, readCallBuffer } from './components/CallSessionBar';
 import { SparkReplyView } from './components/SparkReplyView';
 import { VoiceRecorder, type RecordedClip } from './components/VoiceRecorder';
 import {
   ApiError,
+  type CallSession,
   type CreatedSpark,
   createMember,
   createSpark,
@@ -14,6 +16,7 @@ import {
   refreshWhisper,
   type SavedDrop,
   seedDemoFamily,
+  startCallSession,
   uploadDrop,
   whisperAudioUrl,
 } from './lib/api';
@@ -37,6 +40,13 @@ function formatDaysLabel(days: number | null): string {
 function languageLabel(code: string): string {
   const match = SARVAM_LANGUAGES.find((l) => l.code === code);
   return match ? `${match.nativeName} (${match.code})` : code;
+}
+
+function formatDropKindBadge(kind: string): string {
+  if (kind === 'chai_spark') return 'Chai Spark';
+  if (kind === 'call_capture') return 'Live Call';
+  if (kind === 'debrief') return 'Debrief';
+  return kind;
 }
 
 export function App() {
@@ -78,7 +88,11 @@ function WingmanApp() {
   const [audioVersion, setAudioVersion] = useState<number>(() => Date.now());
   const whisperAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  const [preCallStage, setPreCallStage] = useState<'idle' | 'listening' | 'ready'>('idle');
+  const [activeCall, setActiveCall] = useState<{
+    session: CallSession;
+    stage: 'listening' | 'ready';
+  } | null>(null);
+  const [startingCall, setStartingCall] = useState(false);
 
   const [showSparkPanel, setShowSparkPanel] = useState(false);
   const [customQuestion, setCustomQuestion] = useState('');
@@ -121,8 +135,26 @@ function WingmanApp() {
   useEffect(() => {
     if (!selectedId) {
       setRecentDrops([]);
+      setActiveCall(null);
       return;
     }
+
+    // Restore un-ended call session from localStorage without starting mic recording.
+    const stored = readCallBuffer(selectedId);
+    if (stored) {
+      setActiveCall({
+        session: {
+          id: stored.sessionId,
+          memberId: selectedId,
+          status: 'active',
+          startedAt: stored.startedAt,
+        },
+        stage: 'ready',
+      });
+    } else {
+      setActiveCall(null);
+    }
+
     let active = true;
     fetchMemberDrops(selectedId)
       .then((drops) => {
@@ -159,7 +191,6 @@ function WingmanApp() {
     setSelectedId(id);
     setLastDrop(null);
     setActionError(null);
-    setPreCallStage('idle');
     setCreatedSpark(null);
     setCustomQuestion('');
   }
@@ -281,30 +312,71 @@ function WingmanApp() {
   }
 
   async function handleStartCallFlow() {
-    if (!selectedMember) return;
+    if (!selectedMember || startingCall) return;
     setActionError(null);
+    setStartingCall(true);
 
-    if (!selectedMember.hasWhisper) {
-      setPreCallStage('ready');
-      return;
+    // Start audio synchronously inside tap gesture so iOS Safari allows playback.
+    const audioEl = whisperAudioRef.current;
+    let playPromise: Promise<void> | null = null;
+    if (selectedMember.hasWhisper && audioEl) {
+      audioEl.currentTime = 0;
+      playPromise = audioEl.play().catch(() => {
+        setActionError('Tap Play on the whisper audio below, or press Skip to dial.');
+      });
     }
 
-    setPreCallStage('listening');
-    const audioEl = whisperAudioRef.current;
-    if (audioEl) {
-      try {
-        audioEl.currentTime = 0;
-        await audioEl.play();
-      } catch {
-        setActionError('Tap Play on the whisper audio below, or press Skip to dial.');
+    try {
+      const session =
+        activeCall?.session.memberId === selectedMember.id
+          ? activeCall.session
+          : await startCallSession(selectedMember.id, passcode);
+
+      if (!selectedMember.hasWhisper) {
+        setActiveCall({ session, stage: 'ready' });
+        return;
       }
+
+      setActiveCall({ session, stage: 'listening' });
+      if (playPromise) await playPromise;
+    } catch (err) {
+      if (audioEl && !audioEl.paused) audioEl.pause();
+      handleApiFailure(err);
+    } finally {
+      setStartingCall(false);
     }
   }
 
   function handleSkipWhisper() {
     const audioEl = whisperAudioRef.current;
     if (audioEl && !audioEl.paused) audioEl.pause();
-    setPreCallStage('ready');
+    setActiveCall((prev) => (prev ? { ...prev, stage: 'ready' } : null));
+  }
+
+  function handleCallEnded(result: { memberId: string; lastCalledAt: number; drop?: SavedDrop }) {
+    setActiveCall(null);
+    setMembers((prev) =>
+      prev.map((m) =>
+        m.id === result.memberId
+          ? { ...m, lastCalledAt: result.lastCalledAt, daysSinceLastCall: 0 }
+          : m,
+      ),
+    );
+    if (result.drop) {
+      setLastDrop(result.drop);
+    }
+    void fetchMemberDrops(result.memberId)
+      .then((drops) => setRecentDrops(drops))
+      .catch(() => {});
+    // Sync background-refreshed whisper state once waitUntil finishes.
+    window.setTimeout(() => {
+      void fetchMembers()
+        .then((list) => {
+          setMembers(list);
+          setAudioVersion(Date.now());
+        })
+        .catch(() => {});
+    }, 2500);
   }
 
   async function handleCreateSpark(e: FormEvent) {
@@ -507,10 +579,11 @@ function WingmanApp() {
             <div className="flex gap-2">
               <button
                 type="button"
+                disabled={startingCall}
                 onClick={handleStartCallFlow}
-                className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99]"
+                className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
               >
-                Call {selectedMember.name}
+                {startingCall ? 'Starting Call...' : `Call ${selectedMember.name}`}
               </button>
               <button
                 type="button"
@@ -521,46 +594,21 @@ function WingmanApp() {
               </button>
             </div>
 
-            {preCallStage !== 'idle' && (
-              <div className="space-y-2.5 rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] p-3.5">
-                {preCallStage === 'listening' ? (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#2E6F40]">
-                      Listening to 10s whisper...
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleSkipWhisper}
-                      className="text-xs font-semibold text-[#6B5E4C] underline"
-                    >
-                      Skip
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs text-[#557A5F]">
-                        {selectedMember.hasWhisper
-                          ? 'Whisper ready — tap to dial'
-                          : 'No whisper audio cached yet — dial anytime'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setPreCallStage('idle')}
-                        className="text-xs text-[#6B5E4C]"
-                      >
-                        Close
-                      </button>
-                    </div>
-                    <a
-                      href={`tel:${selectedMember.phoneNumber}`}
-                      className="block w-full rounded-xl bg-[#2E6F40] px-4 py-3 text-center text-sm font-semibold text-white"
-                    >
-                      📞 Dial {selectedMember.name} ({selectedMember.phoneNumber})
-                    </a>
-                  </div>
-                )}
-              </div>
+            {activeCall && activeCall.session.memberId === selectedMember.id && (
+              <CallSessionBar
+                key={activeCall.session.id}
+                member={selectedMember}
+                session={activeCall.session}
+                stage={activeCall.stage}
+                speechLang={speechLang}
+                passcode={passcode}
+                onSkipWhisper={handleSkipWhisper}
+                onCallEnded={handleCallEnded}
+                onCaptureSaved={(drop) => {
+                  setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
+                }}
+                onAuthError={handleApiFailure}
+              />
             )}
 
             {showSparkPanel && (
@@ -744,7 +792,9 @@ function WingmanApp() {
                   preload="metadata"
                   src={whisperAudioUrl(selectedMember.id, audioVersion)}
                   onEnded={() => {
-                    if (preCallStage === 'listening') setPreCallStage('ready');
+                    setActiveCall((prev) =>
+                      prev && prev.stage === 'listening' ? { ...prev, stage: 'ready' } : prev,
+                    );
                   }}
                   className="w-full"
                 />
@@ -780,7 +830,7 @@ function WingmanApp() {
                       <span>{drop.sourceLang}</span>
                       {drop.kind !== 'note' && (
                         <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#B85D19]">
-                          {drop.kind === 'chai_spark' ? 'Chai Spark' : drop.kind}
+                          {formatDropKindBadge(drop.kind)}
                         </span>
                       )}
                     </div>

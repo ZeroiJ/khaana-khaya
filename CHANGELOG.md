@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.1] - 2026-12-26 (Verified Call Sessions, Rolling 20s Capture & Quick Debrief)
+
+### Added & Changed
+- **Call Session Schema & Migration (`apps/api/schema.sql`, `apps/api/migrations/0003_call_sessions.sql`):**
+  - Added `call_sessions` table (`id`, `member_id`, `status`, `started_at`, `ended_at`).
+- **Server Call Session Guards & Endpoints (`apps/api/src/index.ts`, `apps/api/src/lib/validation.ts`):**
+  - Added `POST /api/calls/start` (verifies `memberId` exists in `members`, rejects unregistered contacts with `404`, starts `'active'` call session).
+  - Updated `POST /api/drops` so `kind='call_capture'` requires a valid `'active'` `callSessionId` matching `aboutMemberId` before calling Sarvam.
+  - Added `POST /api/calls/:sessionId/end` supporting empty body, JSON `{ notes }`, or `multipart/form-data` `{ audio }` debrief, updating `call_sessions.status = 'ended'` + `members.last_called_at` and refreshing whispers via `waitUntil`.
+- **Initiated-Only Rolling Capture & `localStorage` Sync (`apps/web/src/components/CallSessionBar.tsx`, `apps/web/src/lib/audio.ts`, `apps/web/src/App.tsx`):**
+  - Shared Chrome/iOS Safari MIME detection in `apps/web/src/lib/audio.ts` across `VoiceRecorder` and `CallSessionBar`.
+  - Built explicit opt-in **Live Call Listen (Speakerphone)** using clean 20s header-valid `MediaRecorder` stop/restart segments (zero timeslice header corruption), OS mic-steal detection (`track.onended` + `visibilitychange`), capped `localStorage` buffer (`khaya_call_log_<memberId>`), offline chunk retry flush before call end, and inline Quick Debrief.
+
 ## [0.2.0] - 2026-12-25 (Day 2 — Chai Spark, Demo Family Seed & Whisper-First Call)
 
 ### Added & Changed

@@ -63,17 +63,18 @@
 
 ---
 
-### Dec 26 (Day 2) — Chai Spark, Saved Whisper, Call Button & Demo Family Data
-> **Goal:** Load realistic demo family data early so both of you build with real data, complete the **Chai Spark** link flow, and ship **Whisper-first → Call Dadi**.
+### Dec 26 (Day 2) — Chai Spark, Call Session Capture & Post-Call Debrief
+> **Goal:** Ship Demo Family + Chai Spark (`0.2.0` done), add **website-initiated `Call [Name]` conversation capture** (for registered contacts only) + `localStorage`/D1 chunk sync + `tel:` post-call debrief, and push a Dec 26 commit before midnight.
 
-- **Sujal (`apps/api`):**
-  - [ ] **`POST /api/demo/seed` (Built TODAY, not Day 4!):** Seed realistic circle (*Maa — Marathi/Hindi*, *Dadi — Hindi*, *Papa — Hindi/English*, *Best Friend — English*) with phone numbers, sample drops (`aboutMemberId` properly linked), sample raw health quotes, pending promises, and pre-cached MP3 whispers.
-  - [ ] **Chai Spark API:** `POST /api/sparks` (creates unguessable token + question audio), `GET /api/sparks/:token` (streams question MP3), `POST /api/sparks/:token/reply` (`<=25s`, `status === "pending"` single-use check, IP rate limit, saves drop + triggers refresh).
-- **Archi (`apps/web` + Growth):**
-  - [ ] **1-Click "Load Demo Family"** button in dev/demo UI so both builders test against rich realistic profiles immediately.
-  - [ ] **Parent Chai Spark Page (`/spark/:token`):** Minimal 1-tap screen in parent's language (big Play button + 25s Record Reply button; verified on iPhone).
-  - [ ] **Whisper-First → Call Flow:** Tap contact → plays pre-cached whisper MP3 first → reveals **"📞 Call [Name]"** (`tel:phoneNumber`) button once done (plus Skip/Dial anytime).
-  - [ ] Commit, update `#uForm` (`Building`), post Day-2 social updates (`@SarvamAI` `@SarvamForDevs`).
+- **Done (`0.2.0`):**
+  - [x] `POST /api/demo/seed` + 1-click **Load Demo** UI (*Maa*, *Dadi*, *Papa*, *Best Friend* + sample drops & phone numbers).
+  - [x] **Chai Spark (`/spark/:token`):** `POST /api/sparks`, audio stream, atomic single-reply `POST /api/sparks/:token/reply`, WhatsApp/Copy share.
+  - [x] **Whisper-First → Dial:** Plays cached 10s whisper first, then reveals `tel:` Call link.
+- **Tonight's Dec 26 Additions (Call Session + Capture + Debrief):**
+  - [ ] **Registered-Contact Call Session Guard (`apps/api` + `apps/web`):** Listening/recording only activates when the user explicitly taps **"Call [Name]"** inside the web app for a registered `members` contact (`call_sessions` / `activeCallMemberId` + visible `"Recording Call Notes"` indicator + Stop button — never covert).
+  - [ ] **Chunked Speakerphone Companion + `localStorage` Buffer (`apps/web`):** Captures `<=20–25s` rolling chunks while on speakerphone/companion device (staying safely under Sarvam's `30s` REST cap), buffers pending clips/transcripts in `localStorage` on network hiccups, and syncs each chunk to `POST /api/drops` (`kind="call_capture"`).
+  - [ ] **Honest `tel:` OS Mic-Steal Fallback + Debrief (`POST /api/debrief`):** Because iOS Safari / Android Chrome release mic access when `tel:` opens the native Phone app, detect `track.onended` / mic stop gracefully and keep a 1-tap **"Finished Call? Quick 25s Debrief"** bar ready on return (`POST /api/debrief` updates `last_called_at`, saves notes, and refreshes cached whisper).
+  - [ ] **End of Dec 26 (before 11:00 PM IST):** Push Day-2 commit, re-submit `#uForm` (`days: 2` streak!), and post Day-2 build updates on X (`@SarvamAI` `@SarvamForDevs`).
 
 ---
 

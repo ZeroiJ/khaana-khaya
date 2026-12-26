@@ -41,6 +41,13 @@ export interface CreatedSpark {
   questionEnglish: string;
 }
 
+export interface CallSession {
+  id: string;
+  memberId: string;
+  status: 'active' | 'ended';
+  startedAt: number;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -126,17 +133,60 @@ export async function fetchMemberDrops(memberId: string): Promise<SavedDrop[]> {
 }
 
 export async function uploadDrop(
-  params: { audio: Blob; filename: string; aboutMemberId: string; sourceLang: string },
+  params: {
+    audio: Blob;
+    filename: string;
+    aboutMemberId: string;
+    sourceLang: string;
+    kind?: string;
+    callSessionId?: string;
+  },
   passcode: string,
 ): Promise<SavedDrop> {
+  const fields: Record<string, string> = {
+    aboutMemberId: params.aboutMemberId,
+    sourceLang: params.sourceLang,
+  };
+  if (params.kind) fields.kind = params.kind;
+  if (params.callSessionId) fields.callSessionId = params.callSessionId;
+
   const data = await postAudioForm<{ drop: SavedDrop }>(
     '/api/drops',
     params.audio,
     params.filename,
-    { aboutMemberId: params.aboutMemberId, sourceLang: params.sourceLang },
+    fields,
     passcode,
   );
   return data.drop;
+}
+
+export async function startCallSession(memberId: string, passcode: string): Promise<CallSession> {
+  const data = await postJson<{ session: CallSession }>('/api/calls/start', { memberId }, passcode);
+  return data.session;
+}
+
+export async function endCallSession(
+  sessionId: string,
+  params: { audio?: Blob; filename?: string; sourceLang?: string; notes?: string },
+  passcode: string,
+): Promise<{ ok: boolean; memberId: string; lastCalledAt: number; drop?: SavedDrop }> {
+  if (params.audio) {
+    const fields: Record<string, string> = {};
+    if (params.sourceLang) fields.sourceLang = params.sourceLang;
+    if (params.notes) fields.notes = params.notes;
+    return postAudioForm(
+      `/api/calls/${encodeURIComponent(sessionId)}/end`,
+      params.audio,
+      params.filename || 'clip.webm',
+      fields,
+      passcode,
+    );
+  }
+  return postJson(
+    `/api/calls/${encodeURIComponent(sessionId)}/end`,
+    params.notes ? { notes: params.notes } : {},
+    passcode,
+  );
 }
 
 export async function refreshWhisper(

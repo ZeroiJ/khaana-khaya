@@ -183,3 +183,36 @@ export function isValidSparkToken(token: string | undefined): boolean {
   return typeof token === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(token);
 }
 
+export function validateCallStartInput(
+  raw: Record<string, unknown>,
+): { ok: true; memberId: string } | { ok: false; error: string } {
+  const memberId = typeof raw.memberId === 'string' ? raw.memberId.trim() : '';
+  if (!memberId || memberId.length > 80) {
+    return { ok: false, error: 'memberId is required.' };
+  }
+  return { ok: true, memberId };
+}
+
+export function validateCallDropSession(opts: {
+  kind: string;
+  callSessionId?: string | null;
+  session?: { member_id: string; status: string } | null;
+  aboutMemberId: string;
+}): { ok: true } | { ok: false; status: 400 | 403; error: string } {
+  if (opts.kind !== 'call_capture') return { ok: true };
+
+  const sessionId = typeof opts.callSessionId === 'string' ? opts.callSessionId.trim() : '';
+  if (!sessionId) {
+    return { ok: false, status: 400, error: 'callSessionId is required for call_capture drops.' };
+  }
+  if (!opts.session || opts.session.status !== 'active' || opts.session.member_id !== opts.aboutMemberId) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Call capture requires an active call session for this registered contact.',
+    };
+  }
+  return { ok: true };
+}
+
+

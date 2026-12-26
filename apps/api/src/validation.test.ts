@@ -7,6 +7,8 @@ import {
   parseByteRange,
   type RateBucketEntry,
   validateAudioUpload,
+  validateCallDropSession,
+  validateCallStartInput,
   validateMemberInput,
   validateSourceLang,
   validateSparkCreateInput,
@@ -105,4 +107,51 @@ test('isValidSparkToken enforces URL-safe high-entropy tokens', () => {
   assert.equal(isValidSparkToken('short'), false);
   assert.equal(isValidSparkToken('bad/token/with/slashes'), false);
   assert.equal(isValidSparkToken(crypto.randomUUID()), true);
+});
+
+test('validateCallStartInput and validateCallDropSession enforce registered-call capture guards', () => {
+  assert.equal(validateCallStartInput({}).ok, false);
+  assert.equal(validateCallStartInput({ memberId: '   ' }).ok, false);
+  assert.deepEqual(validateCallStartInput({ memberId: ' member-maa ' }), {
+    ok: true,
+    memberId: 'member-maa',
+  });
+
+  // Regular notes do not require a call session.
+  assert.equal(validateCallDropSession({ kind: 'note', aboutMemberId: 'member-maa' }).ok, true);
+
+  // Call capture requires an active call_sessions row matching aboutMemberId.
+  const missingSession = validateCallDropSession({
+    kind: 'call_capture',
+    callSessionId: '',
+    aboutMemberId: 'member-maa',
+  });
+  assert.equal(missingSession.ok, false);
+  if (!missingSession.ok) assert.equal(missingSession.status, 400);
+
+  const endedSession = validateCallDropSession({
+    kind: 'call_capture',
+    callSessionId: 'call-123',
+    session: { member_id: 'member-maa', status: 'ended' },
+    aboutMemberId: 'member-maa',
+  });
+  assert.equal(endedSession.ok, false);
+  if (!endedSession.ok) assert.equal(endedSession.status, 403);
+
+  const mismatchedMember = validateCallDropSession({
+    kind: 'call_capture',
+    callSessionId: 'call-123',
+    session: { member_id: 'member-dadi', status: 'active' },
+    aboutMemberId: 'member-maa',
+  });
+  assert.equal(mismatchedMember.ok, false);
+  if (!mismatchedMember.ok) assert.equal(mismatchedMember.status, 403);
+
+  const validActive = validateCallDropSession({
+    kind: 'call_capture',
+    callSessionId: 'call-123',
+    session: { member_id: 'member-maa', status: 'active' },
+    aboutMemberId: 'member-maa',
+  });
+  assert.equal(validActive.ok, true);
 });

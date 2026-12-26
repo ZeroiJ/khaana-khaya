@@ -61,11 +61,12 @@ A mobile-first PWA that cures the 45-second *"Khaana khaya? Haan."* freeze on fa
    ```bash
    npx wrangler d1 create khaana-khaya-db
    ```
-2. Apply schema to remote D1 (or apply migration `0002_spark_audio.sql` if upgrading an existing Day-1 DB):
+2. Apply schema to remote D1 (or apply incremental migrations if upgrading an existing DB):
    ```bash
    npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/schema.sql
-   # Existing Day-1 remote D1 upgrade:
+   # Existing DB upgrades:
    # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0002_spark_audio.sql
+   # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0003_call_sessions.sql
    ```
 3. Set Worker secrets and deploy API:
    ```bash

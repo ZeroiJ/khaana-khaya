@@ -1,47 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
+import { describeMicError, detectRecorderFormat, filenameFromMime } from '../lib/audio';
 
 const MAX_DURATION_MS = 25_000;
-
-const MIME_CANDIDATES: ReadonlyArray<{ mime: string; ext: string }> = [
-  { mime: 'audio/webm;codecs=opus', ext: 'clip.webm' },
-  { mime: 'audio/webm', ext: 'clip.webm' },
-  { mime: 'audio/mp4', ext: 'clip.mp4' },
-  { mime: 'audio/aac', ext: 'clip.aac' },
-];
-
-function detectRecorderFormat(): { mimeType?: string; filename: string } {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-    return { filename: 'clip.webm' };
-  }
-  for (const candidate of MIME_CANDIDATES) {
-    if (MediaRecorder.isTypeSupported(candidate.mime)) {
-      return { mimeType: candidate.mime, filename: candidate.ext };
-    }
-  }
-  return { filename: 'clip.mp4' };
-}
-
-function filenameFromMime(mimeType: string, fallback: string): string {
-  const lower = mimeType.toLowerCase();
-  if (lower.includes('mp4') || lower.includes('m4a')) return 'clip.mp4';
-  if (lower.includes('aac')) return 'clip.aac';
-  if (lower.includes('webm')) return 'clip.webm';
-  return fallback;
-}
-
-function describeMicError(err: unknown): string {
-  const name = err instanceof DOMException ? err.name : '';
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return 'Microphone permission denied. Allow mic access in browser settings and retry.';
-  }
-  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return 'No microphone found on this device.';
-  }
-  if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return 'Microphone is busy in another app. Close it and try again.';
-  }
-  return err instanceof Error ? err.message : 'Could not start recording.';
-}
 
 export interface RecordedClip {
   blob: Blob;
@@ -52,10 +12,18 @@ export interface RecordedClip {
 interface VoiceRecorderProps {
   disabled?: boolean;
   isSaving?: boolean;
+  buttonLabel?: string;
+  saveLabel?: string;
   onSave: (clip: RecordedClip) => Promise<boolean>;
 }
 
-export function VoiceRecorder({ disabled, isSaving, onSave }: VoiceRecorderProps) {
+export function VoiceRecorder({
+  disabled,
+  isSaving,
+  buttonLabel = 'Tap to Record Voice Note (max 25s)',
+  saveLabel = 'Save Note',
+  onSave,
+}: VoiceRecorderProps) {
   const [status, setStatus] = useState<'idle' | 'recording' | 'recorded'>('idle');
   const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -211,7 +179,7 @@ export function VoiceRecorder({ disabled, isSaving, onSave }: VoiceRecorderProps
           onClick={startRecording}
           className="w-full rounded-xl bg-[#B85D19] px-5 py-4 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-50"
         >
-          Tap to Record Voice Note (max 25s)
+          {buttonLabel}
         </button>
       )}
 
@@ -266,7 +234,7 @@ export function VoiceRecorder({ disabled, isSaving, onSave }: VoiceRecorderProps
               onClick={handleSave}
               className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-3 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
             >
-              {isSaving ? 'Saving & Transcribing...' : 'Save Note'}
+              {isSaving ? 'Saving & Transcribing...' : saveLabel}
             </button>
           </div>
         </div>
