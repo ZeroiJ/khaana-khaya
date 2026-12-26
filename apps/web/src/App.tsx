@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { SARVAM_LANGUAGES } from '@khaana/shared';
 import { CallSessionBar, readCallBuffer } from './components/CallSessionBar';
+import { FamilyRadar } from './components/FamilyRadar';
 import { SparkReplyView } from './components/SparkReplyView';
 import { VoiceRecorder, type RecordedClip } from './components/VoiceRecorder';
 import {
@@ -13,6 +14,7 @@ import {
   fetchMemberDrops,
   fetchMembers,
   type Member,
+  refreshRadar,
   refreshWhisper,
   type SavedDrop,
   seedDemoFamily,
@@ -20,6 +22,7 @@ import {
   uploadDrop,
   whisperAudioUrl,
 } from './lib/api';
+import { sortByUrgency } from './lib/radar';
 
 const SUBTITLES = [
   'खाना खाया? · Did you eat?',
@@ -87,6 +90,7 @@ function WingmanApp() {
   const [recentDrops, setRecentDrops] = useState<SavedDrop[]>([]);
   const [audioVersion, setAudioVersion] = useState<number>(() => Date.now());
   const whisperAudioRef = useRef<HTMLAudioElement | null>(null);
+  const memberPanelRef = useRef<HTMLElement | null>(null);
 
   const [activeCall, setActiveCall] = useState<{
     session: CallSession;
@@ -118,7 +122,7 @@ function WingmanApp() {
           setShowPasscodeBox(true);
         }
         setMembers(list);
-        if (list.length > 0) setSelectedId(list[0].id);
+        if (list.length > 0) setSelectedId(sortByUrgency(list)[0].id);
       } catch (err) {
         if (!active) return;
         setLoadError(err instanceof Error ? err.message : 'Could not connect to API.');
@@ -195,6 +199,11 @@ function WingmanApp() {
     setCustomQuestion('');
   }
 
+  function handleRadarSelect(id: string) {
+    selectMember(id);
+    memberPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
   async function handleLoadDemo() {
     if (seedingDemo) return;
     setActionError(null);
@@ -203,7 +212,7 @@ function WingmanApp() {
       await seedDemoFamily(passcode);
       const list = await fetchMembers();
       setMembers(list);
-      const target = list.find((m) => m.id === selectedId) ?? list[0] ?? null;
+      const target = list.find((m) => m.id === selectedId) ?? sortByUrgency(list)[0] ?? null;
       if (target) {
         selectMember(target.id);
         const drops = await fetchMemberDrops(target.id).catch(() => []);
@@ -271,6 +280,16 @@ function WingmanApp() {
     }
   }
 
+  // Best effort: the radar still sorts by days since last call if this fails.
+  async function triggerRadarRefresh(memberId: string) {
+    try {
+      const care = await refreshRadar(memberId, passcode);
+      setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, care } : m)));
+    } catch (err) {
+      console.warn('Radar refresh failed', err);
+    }
+  }
+
   async function handleSaveClip(clip: RecordedClip): Promise<boolean> {
     if (!selectedMember) return false;
     setActionError(null);
@@ -292,6 +311,7 @@ function WingmanApp() {
 
       // Fire background whisper synthesis without blocking the "Saved!" response.
       void triggerWhisperRefresh(selectedMember.id, whisperLang || undefined);
+      void triggerRadarRefresh(selectedMember.id);
       return true;
     } catch (err) {
       setIsSavingDrop(false);
@@ -375,7 +395,8 @@ function WingmanApp() {
           setMembers(list);
           setAudioVersion(Date.now());
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => void triggerRadarRefresh(result.memberId));
     }, 2500);
   }
 
@@ -476,28 +497,12 @@ function WingmanApp() {
         )}
 
         <section aria-label="Family contacts" className="space-y-2">
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {members.map((m) => {
-              const selected = m.id === selectedId;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => selectMember(m.id)}
-                  className={`shrink-0 rounded-full border px-4 py-2 text-sm font-medium transition ${
-                    selected
-                      ? 'border-[#B85D19] bg-[#B85D19] text-white'
-                      : 'border-[#E8DEC8] bg-white text-[#4A3F32]'
-                  }`}
-                >
-                  {m.name}
-                </button>
-              );
-            })}
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[#1F1A14]">Who to call</h2>
             <button
               type="button"
               onClick={() => setShowAddForm((v) => !v)}
-              className="shrink-0 rounded-full border border-dashed border-[#CBBBA0] px-3.5 py-2 text-sm font-medium text-[#6B5E4C]"
+              className="rounded-full border border-dashed border-[#CBBBA0] px-3.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
             >
               {showAddForm ? 'Close' : '+ Add'}
             </button>
@@ -554,6 +559,13 @@ function WingmanApp() {
               </button>
             </form>
           )}
+
+          <FamilyRadar
+            members={members}
+            selectedId={selectedId}
+            formatDays={formatDaysLabel}
+            onSelect={handleRadarSelect}
+          />
         </section>
 
         {loading && (
@@ -563,7 +575,10 @@ function WingmanApp() {
         )}
 
         {selectedMember && (
-          <section className="space-y-4 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+          <section
+            ref={memberPanelRef}
+            className="scroll-mt-4 space-y-4 rounded-2xl border border-[#E8DEC8] bg-white p-4"
+          >
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h2 className="text-lg font-semibold text-[#1F1A14]">{selectedMember.name}</h2>
