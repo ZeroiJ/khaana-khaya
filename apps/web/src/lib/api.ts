@@ -1,3 +1,13 @@
+/** Sarvam Prism care reading, from `care_states`. */
+export interface CareState {
+  quotedHealthRaw: string | null;
+  quotedHealthEnglish: string | null;
+  pendingPromises: { text: string }[];
+  urgencyChoice: 'call_now' | 'call_soon' | 'all_good' | null;
+  callNowProb: number | null;
+  updatedAt: number;
+}
+
 export interface Member {
   id: string;
   circleId: string;
@@ -10,6 +20,8 @@ export interface Member {
   hasWhisper: boolean;
   whisperText: string | null;
   whisperUpdatedAt: number | null;
+  /** Absent until the API serves radar data. */
+  care?: CareState | null;
 }
 
 export interface SavedDrop {
@@ -199,6 +211,15 @@ export async function refreshWhisper(
     briefingLang ? { briefingLang } : {},
     passcode,
   );
+}
+
+export async function refreshRadar(memberId: string, passcode: string): Promise<CareState> {
+  const data = await postJson<{ care: CareState }>(
+    `/api/members/${encodeURIComponent(memberId)}/radar/refresh`,
+    {},
+    passcode,
+  );
+  return data.care;
 }
 
 export function whisperAudioUrl(memberId: string, cacheKey: number): string {
