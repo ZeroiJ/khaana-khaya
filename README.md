@@ -5,34 +5,32 @@
 
 A mobile-first PWA that cures the 45-second *"Khaana khaya? Haan."* freeze on family calls without ever making you read a screen mid-call. Capture `<=25s` voice drops during your day, triage who needs a call with **Sarvam Prism**, listen to a pre-cached 10-second whisper before dialing, send 1-tap **Chai Spark** questions to elders, and play a weekly **Sunday Adda** family radio recap.
 
-**Current Status (Feature Freeze · v0.4.1):** Core Wingman (`VoiceRecorder`, `WhisperScreen`, `CallSessionBar`, pre-cached whispers, Chai Sparks, Sarvam Prism Orbiting Radar, promise tracking) and Sunday Adda weekly audio recap are implemented end-to-end with passcode-protected circle reads/audio and calm language-matched voices (`17/17` tests passing). Verified across Hindi/Hinglish (`hi-IN`), Marathi (`mr-IN`), and English (`en-IN`), with all 11 Sarvam languages wired via `@khaana/shared`.
+**Current Status (v0.5.0 · Creator Accounts, Guest Groups & Bounded Cue Lifecycle):** Clean 3-tab phone app (`Calls` | `Contacts` | `Chai Spark`) with lightweight Creator Accounts (`X-Circle-Key`) alongside passcode-protected Demo Circle (`X-App-Passcode`), strict per-circle quotas (`5` call contacts, `2` Chai Spark groups x `12` members, `5` conversation cues per contact with `🗑️ Delete` and automatic Speak-1-of-5-to-clear), opt-in **Earbud Pause Whisper**, guest `/join/:token` Sunday Adda podcast & story drops, `WhisperScreen`, and **Sarvam Prism** Orbiting Radar. Verified across Hindi/Hinglish (`hi-IN`), Marathi (`mr-IN`), and English (`en-IN`), with all 11 Sarvam languages wired via `@khaana/shared`.
 
 ## How It Works (User Flow)
 
 ```mermaid
 flowchart TD
-    Start["You open Khaana Khaya?"] --> Tabs{"3 Core Flows"}
+    Start["You open Khaana Khaya?"] --> Tabs{"3 Phone Tabs"}
 
-    Tabs -->|"1. Calls (Wingman)"| Calls["See Who to Call Next (Family Radar)"]
-    Calls --> Whisper["Tap Call -> Hear 10s Calm Whisper"]
-    Whisper --> Dial["Tap Dial -> Talk on Phone"]
-    Dial --> Debrief["Quick 25s Debrief After Hanging Up (Saved as text only)"]
-    Debrief --> NextCall["Next Call Whisper & Radar Get Smarter"]
+    Tabs -->|"1. Calls"| Calls["Family Orbit Radar + Who to Call Next"]
+    Calls --> Whisper["Tap Call -> 10s WhisperScreen + Live Cue Preview"]
+    Whisper --> Dial["Dial / Live Call Listen (+ Earbud Pause Whisper)"]
+    Dial --> Debrief["Quick Debrief -> Auto-clears Covered Cues (1 of 5)"]
 
-    Tabs -->|"2. Contacts & Notes"| Contacts["Family Directory (+ Add Contact, Language, Notes)"]
-    Contacts --> Note["Record 25s Voice Note Anytime (Saved as text only)"]
-    Note --> NextCall
+    Tabs -->|"2. Contacts (X / 5)"| Contacts["Add Contact + 5-Cue Memory Queue (🗑️ Delete)"]
+    Contacts --> Note["Record <=25s Voice Cue + Prism Care Insights"]
 
-    Tabs -->|"3. Chai Spark & Podcast"| Spark["Send 1-Tap Question Link to Maa or Dadi"]
-    Spark --> Elder["Elder opens WhatsApp link & sends 25s voice reply"]
-    Elder --> Adda["Sunday Adda: Play Weekly Family Podcast"]
+    Tabs -->|"3. Chai Spark"| Spark["Family & Friends Join Links (<=12 guests) + 1-on-1 Prompts"]
+    Spark --> Guest["Guests join at /join/:token -> Drop <=25s Voice Stories"]
+    Guest --> Adda["Sunday Adda: Play Weekly Podcast"]
 ```
 
 ## Architecture
 
-- `packages/shared/src/languages.ts` — Single source of truth for all 11 Sarvam languages (`hi-IN`, `en-IN`, `mr-IN`, `ta-IN`, `bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `od-IN`, `pa-IN`, `te-IN`), Odia API mapper (`or-IN` for `dictate`/`realtime_stt`, `od-IN` for `stt_rest`/`tts`/`translate`/`cloning`), `daysSinceLastCall`, and `sortMembersByUrgency`.
-- `apps/api/` — Cloudflare Workers + Hono (TypeScript) + Cloudflare D1 (`members`, `voice_drops`, `sparks`, `whispers`, `care_states`, `call_sessions`, `adda_episodes`, `adda_segments`), `APP_PASSCODE` header guard across read/write circle endpoints & MP3 streams (while `/api/health` and link-scoped `/spark/:token` elder routes stay public with IP rate limits + atomic single-reply locks), and `206` `Range` MP3 streaming (`serveMp3WithRange`).
-- `apps/web/` — React + Vite + Tailwind CSS v4 + `vite-plugin-pwa` deployed to Cloudflare Pages (`khaana-khaya`), featuring an 11-language hero opening, full-screen warm-dark `WhisperScreen` with word-by-word highlight, interactive Orbiting `RadarPanel`, `AddaPanel`, `/spark/:token` elder reply view, and cross-browser 25s `MediaRecorder` (`audio/webm;codecs=opus` on Chrome/Android, `audio/mp4` / `audio/aac` on iPhone Safari).
+- `packages/shared/src/languages.ts` — Single source of truth for all 11 Sarvam languages (`hi-IN`, `en-IN`, `mr-IN`, `ta-IN`, `bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `od-IN`, `pa-IN`, `te-IN`), Odia API mapper (`or-IN` for `dictate`/`realtime_stt`, `od-IN` for `stt_rest`/`tts`/`translate`/`cloning`), `daysSinceLastCall`, `hasFreshCareState`, and `sortMembersByUrgency`.
+- `apps/api/` — Cloudflare Workers + Hono (TypeScript) + Cloudflare D1 (`circles`, `members`, `voice_drops`, `sparks`, `whispers`, `care_states`, `call_sessions`, `spark_groups`, `group_members`, `adda_episodes`, `adda_segments`), dual circle auth (`X-Circle-Key` SHA-256 creator keys + `APP_PASSCODE` demo lock across read/write routes while `/api/health`, `/spark/:token`, and `/join/:token` stay link-scoped with IP rate limits), per-circle quotas (`5` contacts, `2` groups x `12` members, `5` cues per contact), and `206` `Range` MP3 streaming (`serveMp3WithRange`).
+- `apps/web/` — React + Vite + Tailwind CSS v4 + `vite-plugin-pwa` deployed to Cloudflare Pages (`khaana-khaya`), featuring an 11-language hero opening, top Creator Account switcher, 3-tab phone shell (`Calls | Contacts | Chai Spark`), full-screen warm-dark `WhisperScreen`, interactive Orbiting `RadarPanel`, `CallSessionBar` with **Earbud Pause Whisper**, `JoinGroupView` (`/join/:token`), `SparkReplyView` (`/spark/:token`), and cross-browser 25s `MediaRecorder` (`audio/webm;codecs=opus` on Chrome/Android, `audio/mp4` / `audio/aac` on iPhone Safari).
 
 ## Sarvam AI Products Used (6 Endpoints)
 
@@ -90,6 +88,7 @@ flowchart TD
    # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0002_spark_audio.sql
    # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0003_call_sessions.sql
    # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0004_radar_and_adda.sql
+   # npx wrangler d1 execute khaana-khaya-db --remote --file=apps/api/migrations/0005_circles_groups_cues.sql
    ```
 3. Set Worker secrets and deploy API:
    ```bash

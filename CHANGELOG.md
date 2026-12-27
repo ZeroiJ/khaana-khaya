@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.0] - 2026-12-27 (Creator Accounts, Guest Groups, 5-Cue Lifecycle & 3-Tab Phone UI)
+
+### Added & Changed
+- **Schema & Incremental Migration (`apps/api/schema.sql`, `apps/api/migrations/0005_circles_groups_cues.sql`):**
+  - Added `circles`, `spark_groups`, `group_members`, `voice_drops.group_id`, and `adda_episodes.circle_id` / `group_id`.
+- **Lightweight Creator Accounts & Quotas (`apps/api/src/index.ts`, `apps/api/src/lib/validation.ts`):**
+  - Added `resolveCircleContext` supporting `X-Circle-Key` (SHA-256 hashed via WebCrypto in D1) alongside `X-App-Passcode` for the `default` Demo Circle.
+  - Added `POST /api/auth/create` (gated by `APP_PASSCODE` when set, auto-seeding `Family Group` and `Friends Group`) and `POST /api/auth/login`, plus circle-prefixed demo IDs in `POST /api/demo/seed`.
+  - Enforced server-side quotas: `MAX_CONTACTS_PER_CIRCLE = 5`, `MAX_GROUPS_PER_CIRCLE = 2`, `MAX_GROUP_MEMBERS = 12`, and `MAX_CUES_PER_MEMBER = 5`.
+- **Guest Groups & Public Sunday Adda Scoping (`/api/groups`, `/api/join/:token*`):**
+  - Added `GET /api/groups` (`guardRead`) and account-free link-scoped endpoints (`GET /api/join/:token`, `POST /api/join/:token` capped at 12, `POST /api/join/:token/story`, `POST /api/join/:token/adda/:episodeId/:idx/prepare`, `GET /api/join/:token/adda/audio/:episodeId/:idx`).
+- **Bounded 5-Cue Memory Queue & Earbud Pause Whisper (`apps/api/src/lib/sarvam.ts`, `apps/api/src/index.ts`, `apps/web/src/components/CallSessionBar.tsx`):**
+  - Enforced `409` on `POST /api/drops` when all 5 cue slots are full before calling Sarvam; added `DELETE /api/drops/:id`, `POST /api/drops/:id/speak` (calm Bulbul MP3 response), and `POST /api/members/:id/cues/replace`.
+  - Added `matchCoveredCues` (`sarvam-105b-conversations` + `validateCoveredCueIds`) inside `POST /api/calls/:sessionId/end` to clear prior cues clearly discussed during the call (`clearedCueIds`, `clearedCount`, or `cueLimitBlocked` + `pendingDropDraft`).
+  - Added opt-in **🎧 Earbud Pause Whisper** in `CallSessionBar.tsx` using Web Audio `AnalyserNode` RMS (`rms < 0.015` for `>=2.5s`, `35s` cooldown, `0.35` volume, pauses on `rms > 0.045`).
+- **Phone-App 3-Tab Frontend (`apps/web/src/App.tsx`, `ChaiSparkTab.tsx`, `JoinGroupView.tsx`, `AddaPanel.tsx`, `RadarPanel.tsx`, `WhisperScreen.tsx`):**
+  - Reorganized app into **`Calls` | `Contacts` | `Chai Spark`** with a top Creator Account bar, `5 / 5` contact & cue management (`🗑️ Delete`, post-call `Cleared X` & `Replace & Save Call Note`), Family & Friends invite cards, and `/join/:token` guest screen.
+
 ## [0.4.1] - 2026-12-27 (Passcode-Protected Reads/Audio, Freshness Sorting & Signature UI)
 
 ### Added & Changed

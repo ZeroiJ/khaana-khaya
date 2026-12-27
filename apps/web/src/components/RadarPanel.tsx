@@ -77,6 +77,8 @@ function orbitMetrics(member: Member): { radiusPct: number; opacity: number } {
 
 interface RadarPanelProps {
   members: Member[];
+  selectedId?: string;
+  orbitOnly?: boolean;
   refreshingMemberId: string | null;
   resolvingKey: string | null;
   onRefreshRadar: (memberId: string) => void;
@@ -86,6 +88,8 @@ interface RadarPanelProps {
 
 export function RadarPanel({
   members,
+  selectedId,
+  orbitOnly = false,
   refreshingMemberId,
   resolvingKey,
   onRefreshRadar,
@@ -145,7 +149,9 @@ export function RadarPanel({
                 type="button"
                 onClick={() => onSelectMember(member.id)}
                 style={{ left: `${left}%`, top: `${top}%`, opacity }}
-                className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 px-2.5 py-1.5 text-center shadow-sm transition-all duration-700 hover:scale-105 ${meta.ringClass}`}
+                className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 px-2.5 py-1.5 text-center shadow-sm transition-all duration-700 hover:scale-105 ${
+                  meta.ringClass
+                } ${selectedId === member.id ? 'ring-2 ring-[#1F1A14] ring-offset-2 ring-offset-[#FAF6EE]' : ''}`}
               >
                 <span className="block max-w-[72px] truncate text-[11px] font-semibold leading-tight">
                   {member.name}
@@ -157,7 +163,7 @@ export function RadarPanel({
         </div>
       </div>
 
-      {ranked.map((member) => {
+      {!orbitOnly && ranked.map((member) => {
         const cs = member.careState;
         const fresh = hasFreshCareState(member);
         const meta = urgencyMeta(fresh ? cs?.urgencyChoice : null);

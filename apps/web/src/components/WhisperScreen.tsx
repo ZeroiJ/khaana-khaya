@@ -1,5 +1,5 @@
 import { type RefObject, useEffect, useMemo, useState } from 'react';
-import type { CallSession, Member, SavedDrop } from '../lib/api';
+import type { AuthCredentials, CallSession, EndCallResult, Member, SavedDrop } from '../lib/api';
 import { CallSessionBar } from './CallSessionBar';
 
 const AUDIO_NODES = new WeakMap<
@@ -46,9 +46,10 @@ interface WhisperScreenProps {
   session: CallSession | null;
   audioRef: RefObject<HTMLAudioElement | null>;
   speechLang: string;
-  passcode: string;
+  auth: AuthCredentials;
+  cueDrops: SavedDrop[];
   onClose: () => void;
-  onCallEnded: (result: { memberId: string; lastCalledAt: number; drop?: SavedDrop }) => void;
+  onCallEnded: (result: EndCallResult) => void;
   onCaptureSaved: (drop: SavedDrop) => void;
   onAuthError: (err: unknown) => void;
 }
@@ -58,7 +59,8 @@ export function WhisperScreen({
   session,
   audioRef,
   speechLang,
-  passcode,
+  auth,
+  cueDrops,
   onClose,
   onCallEnded,
   onCaptureSaved,
@@ -294,7 +296,8 @@ export function WhisperScreen({
                   session={session}
                   stage="ready"
                   speechLang={speechLang}
-                  passcode={passcode}
+                  auth={auth}
+                  cueDrops={cueDrops}
                   hideDialButton
                   initialShowDebrief={dialed}
                   onSkipWhisper={() => {}}

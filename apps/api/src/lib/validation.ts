@@ -2,6 +2,10 @@ import { isSupportedLanguageCode, normalizeLanguageCode } from '@khaana/shared';
 
 export const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
 export const MAX_WHISPER_MP3_BYTES = 500_000;
+export const MAX_CONTACTS_PER_CIRCLE = 5;
+export const MAX_GROUPS_PER_CIRCLE = 2;
+export const MAX_GROUP_MEMBERS = 12;
+export const MAX_CUES_PER_MEMBER = 5;
 
 export interface MemberInput {
   name: string;
@@ -310,6 +314,110 @@ export function parseSegmentIndex(rawIdx: string, totalSegments: number): number
   const idx = Number(rawIdx);
   if (!Number.isInteger(idx) || idx < 0 || idx >= totalSegments) return null;
   return idx;
+}
+
+export async function hashTokenSha256(token: string): Promise<string> {
+  const bytes = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export function validateCircleCreateInput(
+  raw: Record<string, unknown>,
+): { ok: true; ownerName: string } | { ok: false; error: string } {
+  const ownerName = typeof raw.ownerName === 'string' ? raw.ownerName.trim() : '';
+  if (ownerName.length < 1 || ownerName.length > 60) {
+    return { ok: false, error: 'Your name is required (1-60 characters).' };
+  }
+  return { ok: true, ownerName };
+}
+
+export function validateCircleLoginInput(
+  raw: Record<string, unknown>,
+): { ok: true; creatorKey: string } | { ok: false; error: string } {
+  const creatorKey = typeof raw.creatorKey === 'string' ? raw.creatorKey.trim() : '';
+  if (creatorKey.length < 12 || creatorKey.length > 128) {
+    return { ok: false, error: 'Enter a valid creator key.' };
+  }
+  return { ok: true, creatorKey };
+}
+
+export function validateGroupJoinInput(
+  raw: Record<string, unknown>,
+): { ok: true; displayName: string; preferredLanguage: string } | { ok: false; error: string } {
+  const displayName = typeof raw.displayName === 'string' ? raw.displayName.trim() : '';
+  const langRaw = typeof raw.preferredLanguage === 'string' ? raw.preferredLanguage.trim() : '';
+  if (displayName.length < 1 || displayName.length > 60) {
+    return { ok: false, error: 'Your name is required (1-60 characters).' };
+  }
+  if (!isSupportedLanguageCode(langRaw)) {
+    return { ok: false, error: 'Unsupported language.' };
+  }
+  return { ok: true, displayName, preferredLanguage: normalizeLanguageCode(langRaw) };
+}
+
+export function validateCoveredCueIds(
+  rawIds: unknown,
+  priorCueIds: readonly string[],
+): string[] {
+  if (!Array.isArray(rawIds) || priorCueIds.length === 0) return [];
+  const allowed = new Set(priorCueIds);
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const id of rawIds) {
+    if (typeof id !== 'string') continue;
+    const trimmed = id.trim();
+    if (allowed.has(trimmed) && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      matched.push(trimmed);
+    }
+  }
+  return matched;
+}
+
+export interface CueDraftInput {
+  rawTranscript: string;
+  cleanText: string;
+  sourceLang: string;
+  englishCanonicalText: string;
+}
+
+export function validateCueReplaceInput(
+  raw: Record<string, unknown>,
+): { ok: true; deleteDropId: string; draft: CueDraftInput } | { ok: false; error: string } {
+  const deleteDropId = typeof raw.deleteDropId === 'string' ? raw.deleteDropId.trim() : '';
+  if (!deleteDropId) {
+    return { ok: false, error: 'deleteDropId is required.' };
+  }
+  const draftRaw = raw.draft as Record<string, unknown> | undefined;
+  if (!draftRaw || typeof draftRaw !== 'object') {
+    return { ok: false, error: 'draft note is required.' };
+  }
+  const cleanText = typeof draftRaw.cleanText === 'string' ? draftRaw.cleanText.trim() : '';
+  if (!cleanText) {
+    return { ok: false, error: 'draft.cleanText is required.' };
+  }
+  const rawTranscript =
+    typeof draftRaw.rawTranscript === 'string' && draftRaw.rawTranscript.trim()
+      ? draftRaw.rawTranscript.trim()
+      : cleanText;
+  const sourceLangRaw =
+    typeof draftRaw.sourceLang === 'string' ? draftRaw.sourceLang.trim() : 'en-IN';
+  const sourceLang = isSupportedLanguageCode(sourceLangRaw)
+    ? normalizeLanguageCode(sourceLangRaw)
+    : 'en-IN';
+  const englishCanonicalText =
+    typeof draftRaw.englishCanonicalText === 'string' && draftRaw.englishCanonicalText.trim()
+      ? draftRaw.englishCanonicalText.trim()
+      : cleanText;
+
+  return {
+    ok: true,
+    deleteDropId,
+    draft: { rawTranscript, cleanText, sourceLang, englishCanonicalText },
+  };
 }
 
 

@@ -1,5 +1,5 @@
 import { getLanguageCode, normalizeLanguageCode, type UrgencyChoice } from '@khaana/shared';
-import { MAX_WHISPER_MP3_BYTES, parseJsonSafely, verifyQuotedHealthRaw } from './validation.ts';
+import { MAX_WHISPER_MP3_BYTES, parseJsonSafely, validateCoveredCueIds, verifyQuotedHealthRaw } from './validation.ts';
 
 const SARVAM_BASE = 'https://api.sarvam.ai';
 
@@ -563,4 +563,36 @@ export async function generateAddaEpisodeScript(
       : 'Sunday Family Adda';
 
   return { title, segments };
+}
+
+export async function matchCoveredCues(
+  apiKey: string,
+  priorCues: ReadonlyArray<{ id: string; rawTranscript: string; englishCanonicalText: string }>,
+  spokenText: string,
+): Promise<string[]> {
+  if (priorCues.length === 0 || !spokenText.trim()) return [];
+
+  const cueList = priorCues
+    .map((c, idx) => `${idx + 1}. id="${c.id}" | note="${c.englishCanonicalText || c.rawTranscript}"`)
+    .join('\n');
+
+  try {
+    const raw = await callSarvamChatRaw(
+      apiKey,
+      'You match which saved reminder cues were clearly covered or followed up on during a family phone call. ' +
+        'Return STRICT JSON only: {"coveredIds": string[]}. ' +
+        'Only include exact IDs from the cue list when the call notes/debrief clearly show that topic was asked about, answered, or completed. If unsure, return [].',
+      `Saved cues before the call:\n${cueList}\n\nWhat was spoken/debriefed on the call:\n${spokenText.slice(0, 1500)}`,
+      { maxTokens: 180, temperature: 0.1, emptyError: 'Empty cue match response.' },
+    );
+
+    const parsed = parseJsonSafely<{ coveredIds?: unknown }>(raw);
+    return validateCoveredCueIds(
+      parsed?.coveredIds,
+      priorCues.map((c) => c.id),
+    );
+  } catch (err) {
+    console.warn('matchCoveredCues failed, returning empty:', err);
+    return [];
+  }
 }

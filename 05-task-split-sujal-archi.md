@@ -96,8 +96,9 @@
 
 - **Decision Gate (Morning Dec 28 — Pick ONE):**
   - [x] **Path A — Sunday Adda (Weekly Family Recap Tab):** `105B` plans `<=420`-char segments; `POST /api/adda/:episodeId/segment/:idx/prepare` translates (`Mayura <=1,000` chars) & caches MP3 (`GET .../audio`) **1 segment per Worker request**; sequential player tab built (`AddaPanel.tsx`).
+  - [x] **v0.5.0 Polish & Quotas (`Calls | Contacts | Chai Spark`):** Added Creator Accounts (`X-Circle-Key`), 5-contact / 2x12-group quotas, `/join/:token` guest Sunday Adda groups, 5-cue Delete + Speak-1-of-5-to-clear, and opt-in **Earbud Pause Whisper**.
   - **Path B — `Content Studio` Voice Cloning:** *(Cut per 1-bonus scope rule — Path A chosen).*
-- **Both (Evening Dec 28):** **FEATURE FREEZE.** No new features after tonight—only bug fixes and polish on Day 5. Push Day-4 commits + `#uForm` + social posts.
+- **Both (Evening Dec 28):** **FEATURE FREEZE.** No new features after tonight—only bug fixes, Android + borrowed-iPhone Safari QA, and polish on Day 5. Push Day-4 commits + `#uForm` + social posts.
 
 ---
 

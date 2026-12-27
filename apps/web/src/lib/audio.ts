@@ -1,4 +1,4 @@
-import { ApiError } from './api';
+import { ApiError, authHeaders, type AuthCredentials } from './api';
 
 const MIME_CANDIDATES: ReadonlyArray<{ mime: string; ext: string }> = [
   { mime: 'audio/webm;codecs=opus', ext: 'clip.webm' },
@@ -42,22 +42,20 @@ export function describeMicError(err: unknown): string {
 }
 
 /**
- * Loads MP3 audio with `X-App-Passcode` header into a revocable Object URL so
- * passcodes never appear in `<audio src>` query strings.
+ * Loads MP3 audio with `X-Circle-Key` / `X-App-Passcode` headers into a revocable
+ * Object URL so credentials never appear in `<audio src>` query strings.
  */
 export async function loadProtectedAudioUrl(
   url: string,
-  passcode: string,
+  auth: string | AuthCredentials,
   signal?: AbortSignal,
 ): Promise<{ url: string; revoke: () => void }> {
-  if (!passcode) {
+  const headers = authHeaders(auth);
+  if (Object.keys(headers).length === 0) {
     return { url, revoke: () => {} };
   }
 
-  const res = await fetch(url, {
-    headers: { 'X-App-Passcode': passcode },
-    signal,
-  });
+  const res = await fetch(url, { headers, signal });
   if (!res.ok) {
     const payload = (await res.json().catch(() => null)) as { error?: string } | null;
     throw new ApiError(res.status, payload?.error || `Audio request failed (${res.status})`);

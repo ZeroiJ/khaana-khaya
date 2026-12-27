@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
+  type AuthCredentials,
   type CallSession,
+  type EndCallResult,
   endCallSession,
   type Member,
   type SavedDrop,
+  speakDropAudio,
   uploadDrop,
 } from '../lib/api';
 import { describeMicError, detectRecorderFormat, filenameFromMime } from '../lib/audio';
@@ -15,6 +18,10 @@ const MAX_ENTRIES = 15;
 const MAX_PENDING_CHUNKS = 5;
 const MAX_PENDING_CHUNK_BYTES = 350_000;
 const MAX_CONSECUTIVE_422 = 2;
+const QUIET_RMS_THRESHOLD = 0.015;
+const SPEECH_INTERRUPT_RMS = 0.045;
+const SILENCE_TRIGGER_MS = 2500;
+const EARBUD_COOLDOWN_MS = 35_000;
 
 export interface CallLogEntry {
   id: string;
@@ -121,11 +128,12 @@ interface CallSessionBarProps {
   session: CallSession;
   stage: 'listening' | 'ready';
   speechLang: string;
-  passcode: string;
+  auth: AuthCredentials;
+  cueDrops: SavedDrop[];
   hideDialButton?: boolean;
   initialShowDebrief?: boolean;
   onSkipWhisper: () => void;
-  onCallEnded: (result: { memberId: string; lastCalledAt: number; drop?: SavedDrop }) => void;
+  onCallEnded: (result: EndCallResult) => void;
   onCaptureSaved: (drop: SavedDrop) => void;
   onAuthError: (err: unknown) => void;
 }
@@ -135,7 +143,8 @@ export function CallSessionBar({
   session,
   stage,
   speechLang,
-  passcode,
+  auth,
+  cueDrops,
   hideDialButton = false,
   initialShowDebrief = false,
   onSkipWhisper,
@@ -153,6 +162,9 @@ export function CallSessionBar({
   });
 
   const [isListening, setIsListening] = useState(false);
+  const [activeStream, setActiveStream] = useState<MediaStream | null>(null);
+  const [earbudWhisper, setEarbudWhisper] = useState(false);
+  const [lastWhisperedCue, setLastWhisperedCue] = useState<string | null>(null);
   const [segmentElapsedMs, setSegmentElapsedMs] = useState(0);
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -163,6 +175,10 @@ export function CallSessionBar({
   const [isEnding, setIsEnding] = useState(false);
 
   const streamRef = useRef<MediaStream | null>(null);
+  const cueDropsRef = useRef(cueDrops);
+  cueDropsRef.current = cueDrops;
+  const authRef = useRef(auth);
+  authRef.current = auth;
   const recorderRef = useRef<MediaRecorder | null>(null);
   const segmentTimerRef = useRef<number | null>(null);
   const progressTimerRef = useRef<number | null>(null);
@@ -229,6 +245,7 @@ export function CallSessionBar({
     streamRef.current = null;
     recorderRef.current = null;
     listeningRef.current = false;
+    setActiveStream(null);
     setIsListening(false);
     setSegmentElapsedMs(0);
   }
@@ -337,7 +354,7 @@ export function CallSessionBar({
             kind: 'call_capture',
             callSessionId: session.id,
           },
-          passcode,
+          authRef.current,
         );
         consecutive422Ref.current = 0;
         const syncedEntry: CallLogEntry = {
@@ -384,7 +401,6 @@ export function CallSessionBar({
       member.id,
       onAuthError,
       onCaptureSaved,
-      passcode,
       persistBuffer,
       queuePendingChunk,
       session.id,
@@ -513,6 +529,7 @@ export function CallSessionBar({
       manualStopRef.current = false;
       wantContinueRef.current = true;
       listeningRef.current = true;
+      setActiveStream(stream);
       setIsListening(true);
 
       stream.getTracks().forEach((track) => {
@@ -527,6 +544,113 @@ export function CallSessionBar({
       setMicNotice(describeMicError(err));
     }
   }
+
+  useEffect(() => {
+    if (!earbudWhisper || !isListening || !activeStream || cueDrops.length === 0) {
+      setLastWhisperedCue(null);
+      return;
+    }
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    let closed = false;
+    let quietStart: number | null = null;
+    let lastTriggeredAt = 0;
+    let lastCueId: string | null = null;
+    let fetchingCue = false;
+    let revokeCurrent = () => {};
+
+    const cueAudio = new Audio();
+    cueAudio.volume = 0.35;
+
+    let ctx: AudioContext | null = null;
+    let intervalId: number | null = null;
+
+    try {
+      ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(activeStream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+
+      const samples = new Uint8Array(analyser.fftSize);
+      intervalId = window.setInterval(() => {
+        if (closed || !listeningRef.current) return;
+        analyser.getByteTimeDomainData(samples);
+
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const centered = (samples[i] - 128) / 128;
+          sumSq += centered * centered;
+        }
+        const rms = Math.sqrt(sumSq / samples.length);
+        const now = Date.now();
+
+        if (rms > SPEECH_INTERRUPT_RMS && !cueAudio.paused) {
+          cueAudio.pause();
+        }
+
+        if (rms < QUIET_RMS_THRESHOLD) {
+          if (quietStart === null) quietStart = now;
+          const cues = cueDropsRef.current;
+          const readyToWhisper =
+            cues.length > 0 &&
+            !fetchingCue &&
+            cueAudio.paused &&
+            now - quietStart >= SILENCE_TRIGGER_MS &&
+            now - lastTriggeredAt >= EARBUD_COOLDOWN_MS;
+
+          if (readyToWhisper) {
+            const pool =
+              cues.length > 1 && lastCueId ? cues.filter((c) => c.id !== lastCueId) : cues;
+            const chosen = pool[Math.floor(Math.random() * pool.length)];
+            if (chosen) {
+              lastCueId = chosen.id;
+              lastTriggeredAt = now;
+              quietStart = null;
+              fetchingCue = true;
+
+              void speakDropAudio(chosen.id, authRef.current)
+                .then((loaded) => {
+                  if (closed || !listeningRef.current) {
+                    loaded.revoke();
+                    return;
+                  }
+                  revokeCurrent();
+                  revokeCurrent = loaded.revoke;
+                  cueAudio.src = loaded.url;
+                  cueAudio.volume = 0.35;
+                  setLastWhisperedCue(chosen.cleanText || chosen.rawTranscript);
+                  void cueAudio.play().catch(() => {});
+                })
+                .catch(() => {})
+                .finally(() => {
+                  fetchingCue = false;
+                });
+            }
+          }
+        } else {
+          quietStart = null;
+        }
+      }, 160);
+    } catch {
+      return;
+    }
+
+    return () => {
+      closed = true;
+      if (intervalId !== null) window.clearInterval(intervalId);
+      cueAudio.pause();
+      revokeCurrent();
+      if (ctx) void ctx.close().catch(() => {});
+    };
+  }, [earbudWhisper, isListening, activeStream, cueDrops.length]);
 
   async function stopActiveCaptureBeforeEnd(): Promise<void> {
     if (!listeningRef.current && recorderRef.current?.state !== 'recording') {
@@ -572,7 +696,7 @@ export function CallSessionBar({
           sourceLang: speechLang,
           notes: debriefNotes.trim() || undefined,
         },
-        passcode,
+        authRef.current,
       );
 
       clearCallBuffer(member.id);
@@ -581,7 +705,7 @@ export function CallSessionBar({
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         clearCallBuffer(member.id);
-        onCallEnded({ memberId: member.id, lastCalledAt: member.lastCalledAt ?? Date.now() });
+        onCallEnded({ ok: true, memberId: member.id, lastCalledAt: member.lastCalledAt ?? Date.now() });
         return true;
       }
       if (err instanceof ApiError && err.status === 401) {
@@ -682,9 +806,34 @@ export function CallSessionBar({
       )}
 
       {isListening && (
-        <div className="flex items-center gap-2 rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs font-medium text-[#9B291B]">
-          <span className="inline-block h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-[#C83E2B]" />
-          <span>Recording call notes for {member.name} · Registered call</span>
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs font-medium text-[#9B291B]">
+            <span className="inline-block h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-[#C83E2B]" />
+            <span>Recording call notes for {member.name} · Registered call</span>
+          </div>
+
+          {cueDrops.length > 0 && (
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#E8DEC8] bg-white px-3 py-2">
+              <input
+                type="checkbox"
+                checked={earbudWhisper}
+                onChange={(e) => setEarbudWhisper(e.target.checked)}
+                className="mt-0.5 accent-[#B85D19]"
+              />
+              <span className="text-xs leading-snug text-[#1F1A14]">
+                <span className="font-semibold">🎧 Earbud Pause Whisper</span>
+                <span className="block text-[11px] text-[#6B5E4C]">
+                  Best on laptop/earbuds: gently speaks 1 random saved cue at low volume after
+                  ~2.5s of silence
+                </span>
+                {lastWhisperedCue && earbudWhisper && (
+                  <span className="mt-1 block text-[11px] font-medium text-[#B85D19]">
+                    Last whispered: “{lastWhisperedCue}”
+                  </span>
+                )}
+              </span>
+            </label>
+          )}
         </div>
       )}
 

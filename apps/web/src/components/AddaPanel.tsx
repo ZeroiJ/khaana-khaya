@@ -4,18 +4,22 @@ import {
   type AddaEpisode,
   addaSegmentAudioUrl,
   ApiError,
+  type AuthCredentials,
   fetchLatestAdda,
   generateAddaEpisode,
   prepareAddaSegment,
+  type SparkGroup,
 } from '../lib/api';
 import { loadProtectedAudioUrl } from '../lib/audio';
 
 interface AddaPanelProps {
-  passcode: string;
+  auth: AuthCredentials;
+  groups?: SparkGroup[];
   onAuthError: (err: unknown) => void;
 }
 
-export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
+export function AddaPanel({ auth, groups = [], onAuthError }: AddaPanelProps) {
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [targetLang, setTargetLang] = useState('hi-IN');
   const [episode, setEpisode] = useState<AddaEpisode | null>(null);
   const [loading, setLoading] = useState(true);
@@ -33,7 +37,8 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
     let active = true;
     setLoading(true);
     setError(null);
-    fetchLatestAdda(passcode)
+    setActiveIdx(null);
+    fetchLatestAdda(auth, selectedGroupId || null)
       .then((ep) => {
         if (active) setEpisode(ep);
       })
@@ -41,7 +46,7 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
         if (!active) return;
         if (err instanceof ApiError && err.status === 401) {
           onAuthError(err);
-          setError('Enter the circle passcode above to view Sunday Adda.');
+          setError('Enter your circle key or passcode above to view Sunday Adda.');
         } else {
           setError(err instanceof Error ? err.message : 'Failed to load Sunday Adda.');
         }
@@ -52,7 +57,7 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
     return () => {
       active = false;
     };
-  }, [passcode]);
+  }, [auth.circleKey, auth.passcode, selectedGroupId]);
 
   useEffect(() => {
     return () => {
@@ -76,7 +81,7 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
     setAutoChain(false);
 
     try {
-      const created = await generateAddaEpisode(targetLang, passcode);
+      const created = await generateAddaEpisode(targetLang, auth, selectedGroupId || null);
       setEpisode(created);
     } catch (err) {
       handleError(err);
@@ -92,7 +97,7 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
 
     setPreparingIdx(idx);
     try {
-      const res = await prepareAddaSegment(ep.id, idx, passcode);
+      const res = await prepareAddaSegment(ep.id, idx, auth);
       setEpisode((prev) => {
         if (!prev || prev.id !== ep.id) return prev;
         return {
@@ -127,7 +132,7 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
     try {
       const loaded = await loadProtectedAudioUrl(
         addaSegmentAudioUrl(episode.id, idx),
-        passcode,
+        auth,
       );
       revokeAudioRef.current();
       revokeAudioRef.current = loaded.revoke;
@@ -169,9 +174,31 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
         <div>
           <h2 className="text-base font-semibold text-[#1F1A14]">Sunday Adda · Family Radio</h2>
           <p className="mt-0.5 text-xs text-[#6B5E4C]">
-            Turns recent family notes into a 3–4 part spoken weekly recap in your chosen language.
+            Turns recent family &amp; group notes into a 3–4 part spoken weekly recap.
           </p>
         </div>
+
+        {groups.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { id: '', label: 'All Circle' },
+              ...groups.map((g) => ({ id: g.id, label: g.name })),
+            ].map((opt) => (
+              <button
+                key={opt.id || 'all'}
+                type="button"
+                onClick={() => setSelectedGroupId(opt.id)}
+                className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                  selectedGroupId === opt.id
+                    ? 'border-[#1F1A14] bg-[#1F1A14] text-white'
+                    : 'border-[#E8DEC8] bg-[#FAF6EE] text-[#4A3F32]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="flex gap-2">
           <select

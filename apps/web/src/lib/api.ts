@@ -70,6 +70,65 @@ export interface CallSession {
   startedAt: number;
 }
 
+export interface AuthCredentials {
+  passcode?: string;
+  circleKey?: string;
+}
+
+export interface CircleAuthResult {
+  ok: boolean;
+  circleId: string;
+  ownerName: string;
+  creatorKey?: string;
+}
+
+export interface PendingDropDraft {
+  rawTranscript: string;
+  cleanText: string;
+  sourceLang: string;
+  englishCanonicalText: string;
+}
+
+export interface EndCallResult {
+  ok: boolean;
+  memberId: string;
+  lastCalledAt: number;
+  clearedCueIds?: string[];
+  clearedCount?: number;
+  cueLimitBlocked?: boolean;
+  drop?: SavedDrop;
+  pendingDropDraft?: PendingDropDraft;
+}
+
+export interface GroupMember {
+  id: string;
+  displayName: string;
+  preferredLanguage: string;
+  joinedAt: number;
+}
+
+export interface SparkGroup {
+  id: string;
+  groupType: string;
+  name: string;
+  joinToken: string;
+  joinPath: string;
+  memberCount: number;
+  maxMembers: number;
+  members: GroupMember[];
+}
+
+export interface JoinGroupDetails {
+  groupId: string;
+  groupName: string;
+  groupType: string;
+  ownerName: string;
+  memberCount: number;
+  maxMembers: number;
+  members: GroupMember[];
+  latestEpisode: AddaEpisode | null;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -85,8 +144,18 @@ function apiUrl(path: string): string {
   return `${API_BASE}${path}`;
 }
 
-function authHeaders(passcode?: string): Record<string, string> {
-  return passcode ? { 'X-App-Passcode': passcode } : {};
+export function authHeaders(auth?: string | AuthCredentials): Record<string, string> {
+  if (!auth) return {};
+  if (typeof auth === 'string') {
+    const clean = auth.trim();
+    return clean ? { 'X-App-Passcode': clean } : {};
+  }
+  const headers: Record<string, string> = {};
+  const passcode = auth.passcode?.trim();
+  const circleKey = auth.circleKey?.trim();
+  if (passcode) headers['X-App-Passcode'] = passcode;
+  if (circleKey) headers['X-Circle-Key'] = circleKey;
+  return headers;
 }
 
 async function parseJson<T>(res: Response): Promise<T> {
@@ -97,11 +166,23 @@ async function parseJson<T>(res: Response): Promise<T> {
   return payload as T;
 }
 
-async function postJson<T>(path: string, body: unknown, passcode: string): Promise<T> {
+async function postJson<T>(
+  path: string,
+  body: unknown,
+  auth?: string | AuthCredentials,
+): Promise<T> {
   const res = await fetch(apiUrl(path), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(passcode) },
+    headers: { 'Content-Type': 'application/json', ...authHeaders(auth) },
     body: JSON.stringify(body),
+  });
+  return parseJson<T>(res);
+}
+
+async function deleteJson<T>(path: string, auth?: string | AuthCredentials): Promise<T> {
+  const res = await fetch(apiUrl(path), {
+    method: 'DELETE',
+    headers: authHeaders(auth),
   });
   return parseJson<T>(res);
 }
@@ -111,7 +192,7 @@ async function postAudioForm<T>(
   audio: Blob,
   filename: string,
   extraFields: Record<string, string>,
-  passcode?: string,
+  auth?: string | AuthCredentials,
 ): Promise<T> {
   const form = new FormData();
   form.append('audio', audio, filename);
@@ -119,7 +200,7 @@ async function postAudioForm<T>(
     form.append(key, value);
   }
 
-  const res = await fetch(apiUrl(path), { method: 'POST', headers: authHeaders(passcode), body: form });
+  const res = await fetch(apiUrl(path), { method: 'POST', headers: authHeaders(auth), body: form });
   return parseJson<T>(res);
 }
 
@@ -128,27 +209,42 @@ export async function fetchHealth(): Promise<{ ok: boolean; passcodeRequired: bo
   return parseJson(res);
 }
 
-export async function fetchMembers(passcode = ''): Promise<Member[]> {
-  const res = await fetch(apiUrl('/api/members'), { headers: authHeaders(passcode) });
-  const data = await parseJson<{ members: Member[] }>(res);
-  return data.members;
+export async function createCircleAccount(
+  ownerName: string,
+  passcode?: string,
+): Promise<CircleAuthResult> {
+  return postJson<CircleAuthResult>('/api/auth/create', { ownerName }, { passcode });
+}
+
+export async function loginCircleAccount(creatorKey: string): Promise<CircleAuthResult> {
+  return postJson<CircleAuthResult>('/api/auth/login', { creatorKey });
+}
+
+export async function fetchMembers(
+  auth?: string | AuthCredentials,
+): Promise<{ circleId: string; ownerName: string; members: Member[] }> {
+  const res = await fetch(apiUrl('/api/members'), { headers: authHeaders(auth) });
+  return parseJson<{ circleId: string; ownerName: string; members: Member[] }>(res);
 }
 
 export async function createMember(
   input: { name: string; relation: string; phoneNumber: string; preferredLanguage: string },
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<Member> {
-  const data = await postJson<{ member: Member }>('/api/members', input, passcode);
+  const data = await postJson<{ member: Member }>('/api/members', input, auth);
   return data.member;
 }
 
-export async function seedDemoFamily(passcode: string): Promise<void> {
-  await postJson<{ ok: boolean }>('/api/demo/seed', {}, passcode);
+export async function seedDemoFamily(auth: string | AuthCredentials): Promise<void> {
+  await postJson<{ ok: boolean }>('/api/demo/seed', {}, auth);
 }
 
-export async function fetchMemberDrops(memberId: string, passcode = ''): Promise<SavedDrop[]> {
+export async function fetchMemberDrops(
+  memberId: string,
+  auth?: string | AuthCredentials,
+): Promise<SavedDrop[]> {
   const res = await fetch(apiUrl(`/api/members/${encodeURIComponent(memberId)}/drops`), {
-    headers: authHeaders(passcode),
+    headers: authHeaders(auth),
   });
   const data = await parseJson<{ drops: SavedDrop[] }>(res);
   return data.drops;
@@ -163,7 +259,7 @@ export async function uploadDrop(
     kind?: string;
     callSessionId?: string;
   },
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<SavedDrop> {
   const fields: Record<string, string> = {
     aboutMemberId: params.aboutMemberId,
@@ -177,49 +273,92 @@ export async function uploadDrop(
     params.audio,
     params.filename,
     fields,
-    passcode,
+    auth,
   );
   return data.drop;
 }
 
-export async function startCallSession(memberId: string, passcode: string): Promise<CallSession> {
-  const data = await postJson<{ session: CallSession }>('/api/calls/start', { memberId }, passcode);
+export async function deleteDrop(
+  dropId: string,
+  auth: string | AuthCredentials,
+): Promise<{ ok: boolean; deletedId: string; memberId: string }> {
+  return deleteJson(`/api/drops/${encodeURIComponent(dropId)}`, auth);
+}
+
+export async function speakDropAudio(
+  dropId: string,
+  auth: string | AuthCredentials,
+): Promise<{ url: string; revoke: () => void }> {
+  const res = await fetch(apiUrl(`/api/drops/${encodeURIComponent(dropId)}/speak`), {
+    method: 'POST',
+    headers: authHeaders(auth),
+  });
+  if (!res.ok) {
+    const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new ApiError(res.status, payload?.error || `Cue speech failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  return {
+    url: objectUrl,
+    revoke: () => URL.revokeObjectURL(objectUrl),
+  };
+}
+
+export async function replaceMemberCue(
+  memberId: string,
+  payload: { deleteDropId: string; draft: PendingDropDraft },
+  auth: string | AuthCredentials,
+): Promise<SavedDrop> {
+  const data = await postJson<{ ok: boolean; drop: SavedDrop }>(
+    `/api/members/${encodeURIComponent(memberId)}/cues/replace`,
+    payload,
+    auth,
+  );
+  return data.drop;
+}
+
+export async function startCallSession(
+  memberId: string,
+  auth: string | AuthCredentials,
+): Promise<CallSession> {
+  const data = await postJson<{ session: CallSession }>('/api/calls/start', { memberId }, auth);
   return data.session;
 }
 
 export async function endCallSession(
   sessionId: string,
   params: { audio?: Blob; filename?: string; sourceLang?: string; notes?: string },
-  passcode: string,
-): Promise<{ ok: boolean; memberId: string; lastCalledAt: number; drop?: SavedDrop }> {
+  auth: string | AuthCredentials,
+): Promise<EndCallResult> {
   if (params.audio) {
     const fields: Record<string, string> = {};
     if (params.sourceLang) fields.sourceLang = params.sourceLang;
     if (params.notes) fields.notes = params.notes;
-    return postAudioForm(
+    return postAudioForm<EndCallResult>(
       `/api/calls/${encodeURIComponent(sessionId)}/end`,
       params.audio,
       params.filename || 'clip.webm',
       fields,
-      passcode,
+      auth,
     );
   }
-  return postJson(
+  return postJson<EndCallResult>(
     `/api/calls/${encodeURIComponent(sessionId)}/end`,
     params.notes ? { notes: params.notes } : {},
-    passcode,
+    auth,
   );
 }
 
 export async function refreshWhisper(
   memberId: string,
   briefingLang: string | undefined,
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<{ whisperText: string; languageCode: string; updatedAt: number }> {
   return postJson(
     `/api/members/${encodeURIComponent(memberId)}/whisper/refresh`,
     briefingLang ? { briefingLang } : {},
-    passcode,
+    auth,
   );
 }
 
@@ -229,9 +368,9 @@ export function whisperAudioUrl(memberId: string, cacheKey: number): string {
 
 export async function createSpark(
   params: { memberId: string; customQuestion?: string },
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<CreatedSpark> {
-  return postJson<CreatedSpark>('/api/sparks', params, passcode);
+  return postJson<CreatedSpark>('/api/sparks', params, auth);
 }
 
 export async function fetchSpark(token: string): Promise<SparkDetails> {
@@ -257,12 +396,12 @@ export async function submitSparkReply(
 
 export async function refreshMemberRadar(
   memberId: string,
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<CareStateSummary> {
   const data = await postJson<{ ok: boolean; careState: CareStateSummary }>(
     `/api/members/${encodeURIComponent(memberId)}/radar/refresh`,
     {},
-    passcode,
+    auth,
   );
   return data.careState;
 }
@@ -270,30 +409,87 @@ export async function refreshMemberRadar(
 export async function resolveMemberPromise(
   memberId: string,
   payload: { index?: number; promise?: string },
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<CareStateSummary> {
   const data = await postJson<{ ok: boolean; careState: CareStateSummary }>(
     `/api/members/${encodeURIComponent(memberId)}/promises/resolve`,
     payload,
-    passcode,
+    auth,
   );
   return data.careState;
 }
 
-export async function fetchLatestAdda(passcode = ''): Promise<AddaEpisode | null> {
-  const res = await fetch(apiUrl('/api/adda/latest'), { headers: authHeaders(passcode) });
+export async function fetchGroups(auth: string | AuthCredentials): Promise<SparkGroup[]> {
+  const res = await fetch(apiUrl('/api/groups'), { headers: authHeaders(auth) });
+  const data = await parseJson<{ groups: SparkGroup[] }>(res);
+  return data.groups;
+}
+
+export async function fetchJoinGroup(token: string): Promise<JoinGroupDetails> {
+  const res = await fetch(apiUrl(`/api/join/${encodeURIComponent(token)}`));
+  return parseJson<JoinGroupDetails>(res);
+}
+
+export async function joinGroup(
+  token: string,
+  input: { displayName: string; preferredLanguage: string },
+): Promise<GroupMember> {
+  const data = await postJson<{ ok: boolean; member: GroupMember }>(
+    `/api/join/${encodeURIComponent(token)}`,
+    input,
+  );
+  return data.member;
+}
+
+export async function submitGuestStory(
+  token: string,
+  params: { audio: Blob; filename: string; memberId: string },
+): Promise<SavedDrop> {
+  const data = await postAudioForm<{ ok: boolean; drop: SavedDrop }>(
+    `/api/join/${encodeURIComponent(token)}/story`,
+    params.audio,
+    params.filename,
+    { memberId: params.memberId },
+  );
+  return data.drop;
+}
+
+export async function prepareGuestAddaSegment(
+  token: string,
+  episodeId: string,
+  idx: number,
+): Promise<{ ok: boolean; idx: number; textNative: string; cached: boolean }> {
+  return postJson(
+    `/api/join/${encodeURIComponent(token)}/adda/${encodeURIComponent(episodeId)}/${idx}/prepare`,
+    {},
+  );
+}
+
+export function guestAddaAudioUrl(token: string, episodeId: string, idx: number): string {
+  return apiUrl(
+    `/api/join/${encodeURIComponent(token)}/adda/audio/${encodeURIComponent(episodeId)}/${idx}`,
+  );
+}
+
+export async function fetchLatestAdda(
+  auth?: string | AuthCredentials,
+  groupId?: string | null,
+): Promise<AddaEpisode | null> {
+  const query = groupId ? `?groupId=${encodeURIComponent(groupId)}` : '';
+  const res = await fetch(apiUrl(`/api/adda/latest${query}`), { headers: authHeaders(auth) });
   const data = await parseJson<{ episode: AddaEpisode | null }>(res);
   return data.episode;
 }
 
 export async function generateAddaEpisode(
   targetLang: string,
-  passcode: string,
+  auth: string | AuthCredentials,
+  groupId?: string | null,
 ): Promise<AddaEpisode> {
   const data = await postJson<{ ok: boolean; episode: AddaEpisode }>(
     '/api/adda/generate',
-    { targetLang },
-    passcode,
+    groupId ? { targetLang, groupId } : { targetLang },
+    auth,
   );
   return data.episode;
 }
@@ -301,12 +497,12 @@ export async function generateAddaEpisode(
 export async function prepareAddaSegment(
   episodeId: string,
   idx: number,
-  passcode: string,
+  auth: string | AuthCredentials,
 ): Promise<{ ok: boolean; idx: number; textNative: string; cached: boolean }> {
   return postJson(
     `/api/adda/${encodeURIComponent(episodeId)}/segment/${idx}/prepare`,
     {},
-    passcode,
+    auth,
   );
 }
 

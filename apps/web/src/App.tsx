@@ -1,7 +1,8 @@
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { hasFreshCareState, SARVAM_LANGUAGES, sortMembersByUrgency } from '@khaana/shared';
-import { AddaPanel } from './components/AddaPanel';
 import { CallSessionBar, readCallBuffer } from './components/CallSessionBar';
+import { ChaiSparkTab } from './components/ChaiSparkTab';
+import { JoinGroupView } from './components/JoinGroupView';
 import {
   emotionalToneLabel,
   formatDaysLabel,
@@ -9,23 +10,30 @@ import {
   urgencyMeta,
 } from './components/RadarPanel';
 import { SparkReplyView } from './components/SparkReplyView';
-import { VoiceRecorder, type RecordedClip } from './components/VoiceRecorder';
+import { type RecordedClip, VoiceRecorder } from './components/VoiceRecorder';
 import { WhisperScreen } from './components/WhisperScreen';
 import {
   ApiError,
+  type AuthCredentials,
   type CallSession,
-  type CreatedSpark,
+  createCircleAccount,
   createMember,
-  createSpark,
+  deleteDrop,
+  type EndCallResult,
+  fetchGroups,
   fetchHealth,
   fetchMemberDrops,
   fetchMembers,
+  loginCircleAccount,
   type Member,
+  type PendingDropDraft,
   refreshMemberRadar,
   refreshWhisper,
+  replaceMemberCue,
   resolveMemberPromise,
   type SavedDrop,
   seedDemoFamily,
+  type SparkGroup,
   startCallSession,
   uploadDrop,
   whisperAudioUrl,
@@ -47,6 +55,9 @@ const HERO_PHRASES: ReadonlyArray<{ script: string; language: string }> = [
 ];
 
 const PASSCODE_STORAGE_KEY = 'khaya_passcode';
+const CIRCLE_KEY_STORAGE_KEY = 'khaya_circle_key';
+const MAX_CONTACTS = 5;
+const MAX_CUES = 5;
 
 function languageLabel(code: string): string {
   const match = SARVAM_LANGUAGES.find((l) => l.code === code);
@@ -57,7 +68,7 @@ function formatDropKindBadge(kind: string): string {
   if (kind === 'chai_spark') return 'Chai Spark';
   if (kind === 'call_capture') return 'Live Call';
   if (kind === 'debrief') return 'Debrief';
-  return kind;
+  return 'Voice Cue';
 }
 
 export function App() {
@@ -65,21 +76,42 @@ export function App() {
   if (sparkMatch) {
     return <SparkReplyView token={decodeURIComponent(sparkMatch[1])} />;
   }
-  return <WingmanApp />;
+  const joinMatch = window.location.pathname.match(/^\/join\/([^/]+)\/?$/);
+  if (joinMatch) {
+    return <JoinGroupView token={decodeURIComponent(joinMatch[1])} />;
+  }
+  return <HomeApp />;
 }
 
-function WingmanApp() {
-  const [tab, setTab] = useState<'wingman' | 'radar' | 'adda'>('wingman');
+function HomeApp() {
+  const [tab, setTab] = useState<'calls' | 'contacts' | 'spark'>('calls');
   const [heroIdx, setHeroIdx] = useState(0);
+
+  const [circleInfo, setCircleInfo] = useState<{ circleId: string; ownerName: string }>({
+    circleId: 'default',
+    ownerName: 'Demo Circle',
+  });
   const [members, setMembers] = useState<Member[]>([]);
+  const [groups, setGroups] = useState<SparkGroup[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [passcodeRequired, setPasscodeRequired] = useState(false);
   const [passcode, setPasscode] = useState(() => localStorage.getItem(PASSCODE_STORAGE_KEY) ?? '');
+  const [circleKey, setCircleKey] = useState(
+    () => localStorage.getItem(CIRCLE_KEY_STORAGE_KEY) ?? '',
+  );
+
+  // Account switcher / creator modal state
+  const [showAccountModal, setShowAccountModal] = useState(false);
+  const [newOwnerName, setNewOwnerName] = useState('');
+  const [loginKeyDraft, setLoginKeyDraft] = useState('');
   const [passcodeDraft, setPasscodeDraft] = useState(passcode);
-  const [showPasscodeBox, setShowPasscodeBox] = useState(false);
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const [freshCreatorKey, setFreshCreatorKey] = useState<string | null>(null);
+  const [copiedCreatorKey, setCopiedCreatorKey] = useState(false);
 
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
@@ -92,6 +124,7 @@ function WingmanApp() {
   const [speechLang, setSpeechLang] = useState('auto');
   const [whisperLang, setWhisperLang] = useState('');
   const [isSavingDrop, setIsSavingDrop] = useState(false);
+  const [deletingDropId, setDeletingDropId] = useState<string | null>(null);
   const [isRefreshingWhisper, setIsRefreshingWhisper] = useState(false);
   const [refreshingRadarMemberId, setRefreshingRadarMemberId] = useState<string | null>(null);
   const [resolvingPromiseKey, setResolvingPromiseKey] = useState<string | null>(null);
@@ -99,6 +132,13 @@ function WingmanApp() {
 
   const [lastDrop, setLastDrop] = useState<SavedDrop | null>(null);
   const [recentDrops, setRecentDrops] = useState<SavedDrop[]>([]);
+  const [postCallNotice, setPostCallNotice] = useState<string | null>(null);
+  const [blockedCallNote, setBlockedCallNote] = useState<{
+    memberId: string;
+    draft: PendingDropDraft;
+  } | null>(null);
+  const [replacingCueId, setReplacingCueId] = useState<string | null>(null);
+
   const [audioVersion, setAudioVersion] = useState<number>(() => Date.now());
   const [whisperPlayableUrl, setWhisperPlayableUrl] = useState<string | null>(null);
   const whisperAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -110,11 +150,10 @@ function WingmanApp() {
   const [whisperScreenOpen, setWhisperScreenOpen] = useState(false);
   const [startingCall, setStartingCall] = useState(false);
 
-  const [showSparkPanel, setShowSparkPanel] = useState(false);
-  const [customQuestion, setCustomQuestion] = useState('');
-  const [creatingSpark, setCreatingSpark] = useState(false);
-  const [createdSpark, setCreatedSpark] = useState<CreatedSpark | null>(null);
-  const [copiedSpark, setCopiedSpark] = useState(false);
+  const auth = useMemo<AuthCredentials>(
+    () => ({ passcode, circleKey }),
+    [passcode, circleKey],
+  );
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -123,28 +162,38 @@ function WingmanApp() {
     return () => window.clearInterval(id);
   }, []);
 
-  const loadCircleMembers = useCallback(async (activePasscode: string) => {
+  const loadWorkspace = useCallback(async (activeAuth: AuthCredentials) => {
     setLoading(true);
     setLoadError(null);
     try {
       const health = await fetchHealth();
       setPasscodeRequired(health.passcodeRequired);
-      if (health.passcodeRequired && !activePasscode) {
-        setShowPasscodeBox(true);
+      if (health.passcodeRequired && !activeAuth.circleKey && !activeAuth.passcode) {
+        setShowAccountModal(true);
         setMembers([]);
+        setGroups([]);
         setLoading(false);
         return;
       }
 
-      const list = await fetchMembers(activePasscode);
-      setMembers(list);
-      setSelectedId((prev) => (prev && list.some((m) => m.id === prev) ? prev : list[0]?.id ?? ''));
+      const [memberData, groupList] = await Promise.all([
+        fetchMembers(activeAuth),
+        fetchGroups(activeAuth).catch(() => [] as SparkGroup[]),
+      ]);
+      setCircleInfo({ circleId: memberData.circleId, ownerName: memberData.ownerName });
+      setMembers(memberData.members);
+      setGroups(groupList);
+      setSelectedId((prev) =>
+        prev && memberData.members.some((m) => m.id === prev)
+          ? prev
+          : memberData.members[0]?.id ?? '',
+      );
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        setPasscodeRequired(true);
-        setShowPasscodeBox(true);
+        setShowAccountModal(true);
         setMembers([]);
-        setLoadError('Enter your circle passcode to unlock family notes.');
+        setGroups([]);
+        setLoadError('Sign in with your Creator Key or Demo Passcode to unlock this circle.');
       } else {
         setLoadError(err instanceof Error ? err.message : 'Could not connect to API.');
       }
@@ -154,8 +203,8 @@ function WingmanApp() {
   }, []);
 
   useEffect(() => {
-    void loadCircleMembers(passcode);
-  }, [passcode, loadCircleMembers]);
+    void loadWorkspace(auth);
+  }, [auth, loadWorkspace]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -164,7 +213,6 @@ function WingmanApp() {
       return;
     }
 
-    // Restore un-ended call session from localStorage without starting mic recording.
     const stored = readCallBuffer(selectedId);
     if (stored) {
       setActiveCall({
@@ -181,22 +229,21 @@ function WingmanApp() {
     }
 
     let active = true;
-    fetchMemberDrops(selectedId, passcode)
+    fetchMemberDrops(selectedId, auth)
       .then((drops) => {
         if (active) setRecentDrops(drops);
       })
       .catch((err) => {
         if (!active) return;
         if (err instanceof ApiError && err.status === 401) {
-          setPasscodeRequired(true);
-          setShowPasscodeBox(true);
+          setShowAccountModal(true);
         }
         setRecentDrops([]);
       });
     return () => {
       active = false;
     };
-  }, [selectedId, passcode]);
+  }, [selectedId, auth]);
 
   const sortedMembers = sortMembersByUrgency(members);
   const selectedMember = sortedMembers.find((m) => m.id === selectedId) ?? null;
@@ -213,7 +260,7 @@ function WingmanApp() {
 
     loadProtectedAudioUrl(
       whisperAudioUrl(selectedMember.id, audioVersion),
-      passcode,
+      auth,
       controller.signal,
     )
       .then((loaded) => {
@@ -227,8 +274,7 @@ function WingmanApp() {
       .catch((err) => {
         if (!active || controller.signal.aborted) return;
         if (err instanceof ApiError && err.status === 401) {
-          setPasscodeRequired(true);
-          setShowPasscodeBox(true);
+          setShowAccountModal(true);
         }
         setWhisperPlayableUrl(null);
       });
@@ -238,22 +284,11 @@ function WingmanApp() {
       controller.abort();
       revoke();
     };
-  }, [selectedMember?.id, selectedMember?.hasWhisper, audioVersion, passcode]);
-
-  function handlePasscodeSave(e: FormEvent) {
-    e.preventDefault();
-    const clean = passcodeDraft.trim();
-    localStorage.setItem(PASSCODE_STORAGE_KEY, clean);
-    setPasscode(clean);
-    setShowPasscodeBox(false);
-    setActionError(null);
-    setLoadError(null);
-  }
+  }, [selectedMember?.id, selectedMember?.hasWhisper, audioVersion, auth]);
 
   function handleApiFailure(err: unknown) {
     if (err instanceof ApiError && err.status === 401) {
-      setPasscodeRequired(true);
-      setShowPasscodeBox(true);
+      setShowAccountModal(true);
     }
     setActionError(err instanceof Error ? err.message : 'Something went wrong.');
   }
@@ -262,9 +297,70 @@ function WingmanApp() {
     setSelectedId(id);
     setLastDrop(null);
     setActionError(null);
-    setCreatedSpark(null);
-    setCustomQuestion('');
+    setPostCallNotice(null);
     setWhisperScreenOpen(false);
+  }
+
+  function handlePasscodeSave(e: FormEvent) {
+    e.preventDefault();
+    const clean = passcodeDraft.trim();
+    localStorage.setItem(PASSCODE_STORAGE_KEY, clean);
+    setPasscode(clean);
+    setAccountError(null);
+    setActionError(null);
+    setLoadError(null);
+    if (!circleKey) {
+      setShowAccountModal(false);
+    }
+  }
+
+  async function handleCreateAccount(e: FormEvent) {
+    e.preventDefault();
+    if (accountBusy) return;
+    setAccountError(null);
+    setAccountBusy(true);
+    setCopiedCreatorKey(false);
+    try {
+      const created = await createCircleAccount(newOwnerName, passcode);
+      if (created.creatorKey) {
+        localStorage.setItem(CIRCLE_KEY_STORAGE_KEY, created.creatorKey);
+        setCircleKey(created.creatorKey);
+        setFreshCreatorKey(created.creatorKey);
+      }
+      setNewOwnerName('');
+    } catch (err) {
+      setAccountError(err instanceof Error ? err.message : 'Could not create account.');
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  async function handleLoginAccount(e: FormEvent) {
+    e.preventDefault();
+    if (accountBusy) return;
+    setAccountError(null);
+    setAccountBusy(true);
+    try {
+      const key = loginKeyDraft.trim();
+      await loginCircleAccount(key);
+      localStorage.setItem(CIRCLE_KEY_STORAGE_KEY, key);
+      setCircleKey(key);
+      setFreshCreatorKey(null);
+      setLoginKeyDraft('');
+      setShowAccountModal(false);
+    } catch (err) {
+      setAccountError(err instanceof Error ? err.message : 'Invalid Creator Key.');
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  function handleUseDemoCircle() {
+    localStorage.removeItem(CIRCLE_KEY_STORAGE_KEY);
+    setCircleKey('');
+    setFreshCreatorKey(null);
+    setAccountError(null);
+    setShowAccountModal(false);
   }
 
   async function handleLoadDemo() {
@@ -272,13 +368,19 @@ function WingmanApp() {
     setActionError(null);
     setSeedingDemo(true);
     try {
-      await seedDemoFamily(passcode);
-      const list = await fetchMembers(passcode);
-      setMembers(list);
-      const target = list.find((m) => m.id === selectedId) ?? list[0] ?? null;
+      await seedDemoFamily(auth);
+      const [memberData, groupList] = await Promise.all([
+        fetchMembers(auth),
+        fetchGroups(auth).catch(() => groups),
+      ]);
+      setCircleInfo({ circleId: memberData.circleId, ownerName: memberData.ownerName });
+      setMembers(memberData.members);
+      setGroups(groupList);
+      const target =
+        memberData.members.find((m) => m.id === selectedId) ?? memberData.members[0] ?? null;
       if (target) {
         selectMember(target.id);
-        const drops = await fetchMemberDrops(target.id, passcode).catch(() => []);
+        const drops = await fetchMemberDrops(target.id, auth).catch(() => []);
         setRecentDrops(drops);
         if (!target.hasWhisper) {
           void triggerWhisperRefresh(target.id, whisperLang || undefined);
@@ -293,7 +395,7 @@ function WingmanApp() {
 
   async function handleAddContact(e: FormEvent) {
     e.preventDefault();
-    if (addingMember) return;
+    if (addingMember || members.length >= MAX_CONTACTS) return;
     setActionError(null);
     setAddingMember(true);
     try {
@@ -304,7 +406,7 @@ function WingmanApp() {
           phoneNumber: newPhone,
           preferredLanguage: newLang,
         },
-        passcode,
+        auth,
       );
       setMembers((prev) => [...prev, created]);
       selectMember(created.id);
@@ -322,7 +424,7 @@ function WingmanApp() {
   async function triggerWhisperRefresh(memberId: string, briefingLang?: string) {
     setIsRefreshingWhisper(true);
     try {
-      const refreshed = await refreshWhisper(memberId, briefingLang || undefined, passcode);
+      const refreshed = await refreshWhisper(memberId, briefingLang || undefined, auth);
       setMembers((prev) =>
         prev.map((m) =>
           m.id === memberId
@@ -348,7 +450,7 @@ function WingmanApp() {
     setActionError(null);
     setRefreshingRadarMemberId(memberId);
     try {
-      const careState = await refreshMemberRadar(memberId, passcode);
+      const careState = await refreshMemberRadar(memberId, auth);
       setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, careState } : m)));
     } catch (err) {
       handleApiFailure(err);
@@ -362,7 +464,7 @@ function WingmanApp() {
     setActionError(null);
     setResolvingPromiseKey(`${memberId}:${index}`);
     try {
-      const careState = await resolveMemberPromise(memberId, { index }, passcode);
+      const careState = await resolveMemberPromise(memberId, { index }, auth);
       setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, careState } : m)));
     } catch (err) {
       handleApiFailure(err);
@@ -384,17 +486,16 @@ function WingmanApp() {
           aboutMemberId: selectedMember.id,
           sourceLang: speechLang,
         },
-        passcode,
+        auth,
       );
       setLastDrop(drop);
-      setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
+      setRecentDrops((prev) => [drop, ...prev].slice(0, MAX_CUES));
       setIsSavingDrop(false);
 
-      // Fire background whisper synthesis + pick up background Prism Radar state.
       void triggerWhisperRefresh(selectedMember.id, whisperLang || undefined);
       window.setTimeout(() => {
-        void fetchMembers(passcode)
-          .then((list) => setMembers(list))
+        void fetchMembers(auth)
+          .then((data) => setMembers(data.members))
           .catch(() => {});
       }, 2500);
       return true;
@@ -402,6 +503,50 @@ function WingmanApp() {
       setIsSavingDrop(false);
       handleApiFailure(err);
       return false;
+    }
+  }
+
+  async function handleDeleteCue(dropId: string) {
+    if (deletingDropId || !selectedMember) return;
+    setActionError(null);
+    setDeletingDropId(dropId);
+    try {
+      await deleteDrop(dropId, auth);
+      setRecentDrops((prev) => prev.filter((d) => d.id !== dropId));
+      window.setTimeout(() => {
+        void fetchMembers(auth)
+          .then((data) => {
+            setMembers(data.members);
+            setAudioVersion(Date.now());
+          })
+          .catch(() => {});
+      }, 2000);
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setDeletingDropId(null);
+    }
+  }
+
+  async function handleReplaceCueForDraft(deleteDropId: string) {
+    if (!blockedCallNote || replacingCueId) return;
+    setActionError(null);
+    setReplacingCueId(deleteDropId);
+    try {
+      const saved = await replaceMemberCue(
+        blockedCallNote.memberId,
+        { deleteDropId, draft: blockedCallNote.draft },
+        auth,
+      );
+      setBlockedCallNote(null);
+      setLastDrop(saved);
+      setPostCallNotice('Replaced 1 cue and saved your call note.');
+      const drops = await fetchMemberDrops(blockedCallNote.memberId, auth).catch(() => []);
+      setRecentDrops(drops);
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setReplacingCueId(null);
     }
   }
 
@@ -419,13 +564,13 @@ function WingmanApp() {
   async function handleStartCallFlow() {
     if (!selectedMember || startingCall) return;
     setActionError(null);
+    setPostCallNotice(null);
 
     const hasCachedAudio = Boolean(selectedMember.hasWhisper && whisperPlayableUrl);
     const existingSession =
       activeCall?.session.memberId === selectedMember.id ? activeCall.session : null;
 
     if (hasCachedAudio && whisperAudioRef.current) {
-      // Play synchronously inside tap gesture so iOS/Android never demand a second click.
       const el = whisperAudioRef.current;
       el.currentTime = 0;
       void el.play().catch(() => {});
@@ -434,7 +579,7 @@ function WingmanApp() {
       if (!existingSession) {
         setStartingCall(true);
         try {
-          const session = await startCallSession(selectedMember.id, passcode);
+          const session = await startCallSession(selectedMember.id, auth);
           setActiveCall({ session, stage: 'listening' });
         } catch (err) {
           if (!el.paused) el.pause();
@@ -449,7 +594,6 @@ function WingmanApp() {
       return;
     }
 
-    // Call #1 (no cached whisper): go straight to Dial + Quick Debrief without empty whisper delay.
     setWhisperScreenOpen(false);
     if (existingSession) {
       setActiveCall({ session: existingSession, stage: 'ready' });
@@ -458,7 +602,7 @@ function WingmanApp() {
 
     setStartingCall(true);
     try {
-      const session = await startCallSession(selectedMember.id, passcode);
+      const session = await startCallSession(selectedMember.id, auth);
       setActiveCall({ session, stage: 'ready' });
     } catch (err) {
       handleApiFailure(err);
@@ -467,7 +611,7 @@ function WingmanApp() {
     }
   }
 
-  function handleCallEnded(result: { memberId: string; lastCalledAt: number; drop?: SavedDrop }) {
+  function handleCallEnded(result: EndCallResult) {
     setActiveCall(null);
     setWhisperScreenOpen(false);
     setMembers((prev) =>
@@ -480,65 +624,43 @@ function WingmanApp() {
     if (result.drop) {
       setLastDrop(result.drop);
     }
-    void fetchMemberDrops(result.memberId, passcode)
+    if (result.clearedCount && result.clearedCount > 0) {
+      setPostCallNotice(
+        `Cleared ${result.clearedCount} covered cue(s) you talked about on this call.`,
+      );
+    } else if (!result.cueLimitBlocked) {
+      setPostCallNotice('Call ended and logged.');
+    }
+
+    if (result.cueLimitBlocked && result.pendingDropDraft) {
+      setBlockedCallNote({ memberId: result.memberId, draft: result.pendingDropDraft });
+    } else {
+      setBlockedCallNote(null);
+    }
+
+    void fetchMemberDrops(result.memberId, auth)
       .then((drops) => setRecentDrops(drops))
       .catch(() => {});
-    // Sync background-refreshed whisper & Prism Radar once waitUntil finishes.
+
     window.setTimeout(() => {
-      void fetchMembers(passcode)
-        .then((list) => {
-          setMembers(list);
+      void fetchMembers(auth)
+        .then((data) => {
+          setMembers(data.members);
           setAudioVersion(Date.now());
         })
         .catch(() => {});
     }, 2500);
   }
 
-  async function handleCreateSpark(e: FormEvent) {
-    e.preventDefault();
-    if (!selectedMember || creatingSpark) return;
-    setActionError(null);
-    setCreatingSpark(true);
-    setCopiedSpark(false);
-    try {
-      const spark = await createSpark(
-        {
-          memberId: selectedMember.id,
-          customQuestion: customQuestion.trim() || undefined,
-        },
-        passcode,
-      );
-      setCreatedSpark(spark);
-    } catch (err) {
-      handleApiFailure(err);
-    } finally {
-      setCreatingSpark(false);
-    }
-  }
-
-  async function handleCopySparkLink(url: string) {
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedSpark(true);
-    } catch {
-      setActionError('Copy failed — select and copy the link manually.');
-    }
-  }
-
   const highlightedLangs = SARVAM_LANGUAGES.filter((l) => l.highlighted);
   const otherLangs = SARVAM_LANGUAGES.filter((l) => !l.highlighted);
-  const sparkShareUrl = createdSpark ? `${window.location.origin}${createdSpark.sparkPath}` : '';
-  const whatsappHref = createdSpark
-    ? `https://wa.me/?text=${encodeURIComponent(
-        `${createdSpark.questionNative}\n\nReply with a quick voice note: ${sparkShareUrl}`,
-      )}`
-    : '';
-
   const hero = HERO_PHRASES[heroIdx];
   const careState = selectedMember?.careState ?? null;
   const freshCare = selectedMember && hasFreshCareState(selectedMember) ? careState : null;
   const selectedUrgency = urgencyMeta(freshCare?.urgencyChoice);
   const selectedTone = emotionalToneLabel(freshCare?.emotionalTone);
+  const contactsFull = members.length >= MAX_CONTACTS;
+  const cuesFull = recentDrops.length >= MAX_CUES;
 
   return (
     <div className="min-h-screen bg-[#FAF6EE] px-4 py-6 text-[#1F1A14]">
@@ -552,58 +674,181 @@ function WingmanApp() {
           }
           audioRef={whisperAudioRef}
           speechLang={speechLang}
-          passcode={passcode}
+          auth={auth}
+          cueDrops={recentDrops}
           onClose={() => setWhisperScreenOpen(false)}
           onCallEnded={handleCallEnded}
           onCaptureSaved={(drop) => {
-            setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
+            setRecentDrops((prev) => [drop, ...prev].slice(0, MAX_CUES));
           }}
           onAuthError={handleApiFailure}
         />
       )}
 
+      {/* Keep whisper audio mounted across tabs so Call tap plays synchronously */}
+      <audio
+        ref={whisperAudioRef}
+        crossOrigin="anonymous"
+        preload="metadata"
+        src={whisperPlayableUrl ?? undefined}
+        className="hidden"
+      />
+
       <main className="mx-auto max-w-md space-y-4">
-        <header className="space-y-2">
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <p className="text-3xl font-bold tracking-tight text-[#1F1A14] sm:text-4xl">
-                {hero.script}
-              </p>
-              <p className="mt-1 text-xs font-medium text-[#6B5E4C]">
-                {hero.language} · <span className="font-semibold text-[#B85D19]">Khaana Khaya?</span>
-              </p>
+        <header className="space-y-3">
+          <div>
+            <p className="text-3xl font-bold tracking-tight text-[#1F1A14] sm:text-4xl">
+              {hero.script}
+            </p>
+            <p className="mt-1 text-xs font-medium text-[#6B5E4C]">
+              {hero.language} · <span className="font-semibold text-[#B85D19]">Khaana Khaya?</span>
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E8DEC8] bg-white px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-xs font-semibold text-[#1F1A14]">
+                {circleInfo.ownerName}
+              </span>
+              <span className="shrink-0 rounded-full bg-[#FAF6EE] px-2 py-0.5 text-[11px] font-medium text-[#B85D19]">
+                {members.length}/{MAX_CONTACTS} contacts
+              </span>
             </div>
-            <div className="flex shrink-0 items-center gap-1.5 pt-1">
-              <button
-                type="button"
-                disabled={seedingDemo}
-                onClick={handleLoadDemo}
-                className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#B85D19] disabled:opacity-50"
-              >
-                {seedingDemo ? 'Seeding...' : 'Load Demo'}
-              </button>
-              {(passcodeRequired || passcode) && (
-                <button
-                  type="button"
-                  onClick={() => setShowPasscodeBox((v) => !v)}
-                  className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
-                >
-                  {passcode ? 'Passcode ✓' : 'Set Passcode'}
-                </button>
-              )}
-            </div>
+            <button
+              type="button"
+              onClick={() => setShowAccountModal((v) => !v)}
+              className="shrink-0 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1 text-[11px] font-semibold text-[#4A3F32]"
+            >
+              {showAccountModal ? 'Close' : 'Switch / Create Account'}
+            </button>
           </div>
         </header>
 
+        {showAccountModal && (
+          <section
+            aria-label="Account and Passcode"
+            className="space-y-3.5 rounded-2xl border border-[#E8DEC8] bg-white p-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#1F1A14]">Circle Workspace</h2>
+              {circleKey && (
+                <button
+                  type="button"
+                  onClick={handleUseDemoCircle}
+                  className="text-xs font-semibold text-[#B85D19] underline"
+                >
+                  Use Demo Circle
+                </button>
+              )}
+            </div>
+
+            {freshCreatorKey && (
+              <div className="space-y-2 rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] p-3">
+                <p className="text-xs font-semibold text-[#2E6F40]">
+                  Creator Account Ready — Save your key to log back in on any device:
+                </p>
+                <p className="break-all rounded bg-white px-2.5 py-1.5 font-mono text-xs text-[#1F1A14]">
+                  {freshCreatorKey}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(freshCreatorKey).then(() => {
+                      setCopiedCreatorKey(true);
+                    });
+                  }}
+                  className="w-full rounded-lg bg-[#2E6F40] px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  {copiedCreatorKey ? 'Creator Key Copied!' : 'Copy Creator Key'}
+                </button>
+              </div>
+            )}
+
+            {(passcodeRequired || passcode) && !circleKey && (
+              <form onSubmit={handlePasscodeSave} className="space-y-1.5">
+                <label className="block text-[11px] font-medium text-[#6B5E4C]">
+                  Demo Circle Passcode
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={passcodeDraft}
+                    onChange={(e) => setPasscodeDraft(e.target.value)}
+                    placeholder="Enter circle passcode"
+                    className="min-w-0 flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-[#B85D19] px-3.5 py-2 text-xs font-semibold text-white"
+                  >
+                    Unlock
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <form onSubmit={handleCreateAccount} className="space-y-1.5">
+              <label className="block text-[11px] font-medium text-[#6B5E4C]">
+                Create Your Own Private Circle (up to 5 contacts, 2 groups)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  required
+                  value={newOwnerName}
+                  onChange={(e) => setNewOwnerName(e.target.value)}
+                  placeholder="Your name (e.g. Sujal)"
+                  maxLength={48}
+                  className="min-w-0 flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
+                />
+                <button
+                  type="submit"
+                  disabled={accountBusy}
+                  className="rounded-lg bg-[#1F1A14] px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  Create
+                </button>
+              </div>
+            </form>
+
+            <form onSubmit={handleLoginAccount} className="space-y-1.5">
+              <label className="block text-[11px] font-medium text-[#6B5E4C]">
+                Or Sign In with Existing Creator Key
+              </label>
+              <div className="flex gap-2">
+                <input
+                  required
+                  value={loginKeyDraft}
+                  onChange={(e) => setLoginKeyDraft(e.target.value)}
+                  placeholder="khaya-..."
+                  className="min-w-0 flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 font-mono text-xs outline-none focus:border-[#B85D19]"
+                />
+                <button
+                  type="submit"
+                  disabled={accountBusy}
+                  className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3.5 py-2 text-xs font-semibold text-[#1F1A14] disabled:opacity-50"
+                >
+                  Sign In
+                </button>
+              </div>
+            </form>
+
+            {accountError && (
+              <p role="alert" className="text-xs text-[#9B291B]">
+                {accountError}
+              </p>
+            )}
+          </section>
+        )}
+
         <nav
-          aria-label="Views"
+          aria-label="Phone navigation"
           className="grid grid-cols-3 gap-1 rounded-xl border border-[#E8DEC8] bg-white p-1"
         >
           {(
             [
-              { id: 'wingman', label: 'Wingman' },
-              { id: 'radar', label: 'Family Radar' },
-              { id: 'adda', label: 'Sunday Adda' },
+              { id: 'calls', label: 'Calls' },
+              { id: 'contacts', label: 'Contacts' },
+              { id: 'spark', label: 'Chai Spark' },
             ] as const
           ).map((item) => (
             <button
@@ -621,52 +866,350 @@ function WingmanApp() {
           ))}
         </nav>
 
-        {showPasscodeBox && (
-          <form
-            onSubmit={handlePasscodeSave}
-            className="flex items-center gap-2 rounded-xl border border-[#E8DEC8] bg-white p-3"
-          >
-            <input
-              type="password"
-              value={passcodeDraft}
-              onChange={(e) => setPasscodeDraft(e.target.value)}
-              placeholder="Enter circle passcode"
-              className="min-w-0 flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
-            />
-            <button
-              type="submit"
-              className="rounded-lg bg-[#B85D19] px-3.5 py-2 text-sm font-semibold text-white"
-            >
-              Unlock
-            </button>
-          </form>
-        )}
-
         {loadError && (
           <div className="rounded-xl border border-[#C83E2B]/30 bg-[#FFF5F3] p-4 text-sm text-[#9B291B]">
             {loadError}
           </div>
         )}
 
-        {tab === 'radar' && (
-          <RadarPanel
-            members={sortedMembers}
-            refreshingMemberId={refreshingRadarMemberId}
-            resolvingKey={resolvingPromiseKey}
-            onRefreshRadar={(memberId) => void handleRefreshRadar(memberId)}
-            onResolvePromise={(memberId, index) => void handleResolvePromise(memberId, index)}
-            onSelectMember={(memberId) => {
-              selectMember(memberId);
-              setTab('wingman');
-            }}
-          />
+        {actionError && (
+          <p
+            role="alert"
+            className="rounded-xl border border-[#C83E2B]/30 bg-[#FFF5F3] px-3.5 py-2.5 text-xs text-[#9B291B]"
+          >
+            {actionError}
+          </p>
         )}
 
-        {tab === 'adda' && <AddaPanel passcode={passcode} onAuthError={handleApiFailure} />}
+        {tab === 'calls' && (
+          <div className="space-y-4">
+            {loading ? (
+              <div className="rounded-2xl border border-[#E8DEC8] bg-white p-5 text-sm text-[#6B5E4C]">
+                Loading circle...
+              </div>
+            ) : sortedMembers.length === 0 ? (
+              <div className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-5 text-center">
+                <p className="text-sm text-[#6B5E4C]">No family contacts in this circle yet.</p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={seedingDemo}
+                    onClick={handleLoadDemo}
+                    className="flex-1 rounded-xl bg-[#B85D19] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {seedingDemo ? 'Loading Demo...' : 'Load Demo Family'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('contacts');
+                      setShowAddForm(true);
+                    }}
+                    className="flex-1 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-4 py-2.5 text-xs font-semibold text-[#1F1A14]"
+                  >
+                    + Add Contact
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <RadarPanel
+                  orbitOnly
+                  selectedId={selectedId}
+                  members={sortedMembers}
+                  refreshingMemberId={refreshingRadarMemberId}
+                  resolvingKey={resolvingPromiseKey}
+                  onRefreshRadar={(memberId) => void handleRefreshRadar(memberId)}
+                  onResolvePromise={(memberId, index) => void handleResolvePromise(memberId, index)}
+                  onSelectMember={(memberId) => selectMember(memberId)}
+                />
 
-        {tab === 'wingman' && (
-          <>
-            <section aria-label="Family contacts" className="space-y-2">
+                <section
+                  aria-label="Sorted call priority list"
+                  className="space-y-1.5 rounded-2xl border border-[#E8DEC8] bg-white p-3"
+                >
+                  <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-[#6B5E4C]">
+                    Tap Someone to Call Next
+                  </p>
+                  <div className="space-y-1.5">
+                    {sortedMembers.map((m) => {
+                      const selected = m.id === selectedId;
+                      const fresh = hasFreshCareState(m);
+                      const meta = urgencyMeta(fresh ? m.careState?.urgencyChoice : null);
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => selectMember(m.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition ${
+                            selected
+                              ? 'border-[#B85D19] bg-[#FFF8EE]'
+                              : 'border-[#E8DEC8] bg-[#FAF6EE]'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              aria-hidden="true"
+                              className={`h-2.5 w-2.5 shrink-0 rounded-full ${meta.dotClass}`}
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-[#1F1A14]">
+                                {m.name}{' '}
+                                <span className="font-normal text-[#6B5E4C]">· {m.relation}</span>
+                              </p>
+                              <p className="text-[11px] text-[#6B5E4C]">
+                                {formatDaysLabel(m.daysSinceLastCall)}
+                              </p>
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${meta.pillClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {selectedMember && (
+                  <section className="space-y-3.5 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h2 className="text-lg font-bold text-[#1F1A14]">
+                          Call {selectedMember.name}
+                        </h2>
+                        <p className="text-xs text-[#6B5E4C]">
+                          {selectedMember.relation} · {languageLabel(selectedMember.preferredLanguage)}
+                        </p>
+                      </div>
+                      <span className="rounded-full bg-[#FAF6EE] px-2.5 py-1 text-xs font-medium text-[#6B5E4C]">
+                        {recentDrops.length} / {MAX_CUES} cues
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={startingCall}
+                      onClick={handleStartCallFlow}
+                      className="w-full rounded-xl bg-[#2E6F40] px-4 py-3.5 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60"
+                    >
+                      {startingCall
+                        ? 'Starting Call...'
+                        : activeCall?.session.memberId === selectedMember.id
+                          ? `Resume Call · ${selectedMember.name}`
+                          : `📞 Call ${selectedMember.name}`}
+                    </button>
+
+                    {postCallNotice && (
+                      <div className="rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] px-3 py-2 text-xs font-semibold text-[#2E6F40]">
+                        {postCallNotice}
+                      </div>
+                    )}
+
+                    {blockedCallNote && blockedCallNote.memberId === selectedMember.id && (
+                      <div className="space-y-2.5 rounded-xl border border-[#D9822B]/40 bg-[#FFF8EE] p-3.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-[#8E430D]">
+                              5 / 5 Cues Full — Replace 1 Cue to Save Call Note
+                            </p>
+                            <p className="mt-1 text-xs text-[#1F1A14]">
+                              “{blockedCallNote.draft.cleanText}”
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setBlockedCallNote(null)}
+                            className="text-[11px] font-medium text-[#6B5E4C] underline"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                        <ul className="space-y-1.5">
+                          {recentDrops.map((cue) => (
+                            <li
+                              key={cue.id}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-2 text-xs"
+                            >
+                              <span className="line-clamp-2 text-[#1F1A14]">
+                                {cue.rawTranscript || cue.cleanText}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={replacingCueId !== null}
+                                onClick={() => void handleReplaceCueForDraft(cue.id)}
+                                className="shrink-0 rounded-md bg-[#B85D19] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                              >
+                                {replacingCueId === cue.id
+                                  ? 'Replacing...'
+                                  : 'Replace & Save'}
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {!whisperScreenOpen &&
+                      activeCall &&
+                      activeCall.session.memberId === selectedMember.id && (
+                        <CallSessionBar
+                          key={activeCall.session.id}
+                          member={selectedMember}
+                          session={activeCall.session}
+                          stage="ready"
+                          speechLang={speechLang}
+                          auth={auth}
+                          cueDrops={recentDrops}
+                          onSkipWhisper={() => {}}
+                          onCallEnded={handleCallEnded}
+                          onCaptureSaved={(drop) => {
+                            setRecentDrops((prev) => [drop, ...prev].slice(0, MAX_CUES));
+                          }}
+                          onAuthError={handleApiFailure}
+                        />
+                      )}
+
+                    {selectedMember.hasWhisper && (
+                      <div className="space-y-2 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#1F1A14]">
+                            10s Pre-Call Whisper
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handlePlayWhisper}
+                            className="rounded-lg bg-[#1F1A14] px-3 py-1 text-xs font-semibold text-white"
+                          >
+                            Play Whisper
+                          </button>
+                        </div>
+                        {selectedMember.whisperText && (
+                          <p className="text-xs leading-relaxed text-[#4A3F32]">
+                            {selectedMember.whisperText}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {recentDrops.length > 0 && (
+                      <div className="space-y-1.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3">
+                        <p className="text-[11px] font-semibold text-[#6B5E4C]">
+                          Saved Cues for Next Call ({recentDrops.length}/{MAX_CUES})
+                        </p>
+                        <ul className="space-y-1">
+                          {recentDrops.map((cue) => (
+                            <li
+                              key={cue.id}
+                              className="rounded-lg bg-white px-2.5 py-1.5 text-xs text-[#1F1A14]"
+                            >
+                              {cue.rawTranscript || cue.cleanText}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {tab === 'contacts' && (
+          <div className="space-y-4">
+            <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-[#1F1A14]">
+                    Contacts ({members.length} / {MAX_CONTACTS})
+                  </h2>
+                  <p className="text-xs text-[#6B5E4C]">
+                    Up to 5 close people · max 5 voice cues per person
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={seedingDemo}
+                    onClick={handleLoadDemo}
+                    className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1.5 text-xs font-medium text-[#B85D19] disabled:opacity-50"
+                  >
+                    {seedingDemo ? 'Seeding...' : 'Load Demo'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={contactsFull && !showAddForm}
+                    onClick={() => setShowAddForm((v) => !v)}
+                    className="rounded-lg bg-[#1F1A14] px-2.5 py-1.5 text-xs font-semibold text-white disabled:bg-[#CBBBA0] disabled:text-[#4A3F32]"
+                  >
+                    {showAddForm
+                      ? 'Close'
+                      : contactsFull
+                        ? '5 / 5 limit reached'
+                        : '+ Add Contact'}
+                  </button>
+                </div>
+              </div>
+
+              {showAddForm && (
+                <form
+                  onSubmit={handleAddContact}
+                  className="space-y-2.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
+                >
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      required
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="Name (e.g. Papa)"
+                      className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                    />
+                    <input
+                      required
+                      value={newRelation}
+                      onChange={(e) => setNewRelation(e.target.value)}
+                      placeholder="Relation (e.g. Father)"
+                      className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      required
+                      type="tel"
+                      value={newPhone}
+                      onChange={(e) => setNewPhone(e.target.value)}
+                      placeholder="+91 98..."
+                      className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                    />
+                    <select
+                      value={newLang}
+                      onChange={(e) => setNewLang(e.target.value)}
+                      className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                    >
+                      {SARVAM_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code}>
+                          {l.label} ({l.nativeName})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={addingMember || contactsFull}
+                    className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+                  >
+                    {addingMember
+                      ? 'Adding...'
+                      : contactsFull
+                        ? '5 / 5 limit reached'
+                        : 'Save Contact'}
+                  </button>
+                </form>
+              )}
+
               <div className="flex items-center gap-2 overflow-x-auto pb-1">
                 {sortedMembers.map((m) => {
                   const selected = m.id === selectedId;
@@ -681,7 +1224,7 @@ function WingmanApp() {
                       className={`flex shrink-0 items-center gap-2 rounded-full border px-4 py-2 text-sm font-medium transition ${
                         selected
                           ? 'border-[#B85D19] bg-[#B85D19] text-white'
-                          : 'border-[#E8DEC8] bg-white text-[#4A3F32]'
+                          : 'border-[#E8DEC8] bg-[#FAF6EE] text-[#4A3F32]'
                       }`}
                     >
                       <span
@@ -694,338 +1237,183 @@ function WingmanApp() {
                     </button>
                   );
                 })}
-                <button
-                  type="button"
-                  onClick={() => setShowAddForm((v) => !v)}
-                  className="shrink-0 rounded-full border border-dashed border-[#CBBBA0] px-3.5 py-2 text-sm font-medium text-[#6B5E4C]"
-                >
-                  {showAddForm ? 'Close' : '+ Add'}
-                </button>
               </div>
-
-              {showAddForm && (
-                <form
-                  onSubmit={handleAddContact}
-                  className="space-y-2.5 rounded-2xl border border-[#E8DEC8] bg-white p-4"
-                >
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      required
-                      value={newName}
-                      onChange={(e) => setNewName(e.target.value)}
-                      placeholder="Name (e.g. Papa)"
-                      className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
-                    />
-                    <input
-                      required
-                      value={newRelation}
-                      onChange={(e) => setNewRelation(e.target.value)}
-                      placeholder="Relation (e.g. Father)"
-                      className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      required
-                      type="tel"
-                      value={newPhone}
-                      onChange={(e) => setNewPhone(e.target.value)}
-                      placeholder="+91 98..."
-                      className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
-                    />
-                    <select
-                      value={newLang}
-                      onChange={(e) => setNewLang(e.target.value)}
-                      className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
-                    >
-                      {SARVAM_LANGUAGES.map((l) => (
-                        <option key={l.code} value={l.code}>
-                          {l.label} ({l.nativeName})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={addingMember}
-                    className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
-                  >
-                    {addingMember ? 'Adding...' : 'Add Contact'}
-                  </button>
-                </form>
-              )}
             </section>
 
-            {loading && (
-              <div className="rounded-2xl border border-[#E8DEC8] bg-white p-5 text-sm text-[#6B5E4C]">
-                Loading family circle...
-              </div>
-            )}
-
             {selectedMember && (
-              <section className="space-y-4 rounded-2xl border border-[#E8DEC8] bg-white p-4">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h2 className="text-lg font-semibold text-[#1F1A14]">{selectedMember.name}</h2>
-                    <p className="text-xs text-[#6B5E4C]">
-                      {selectedMember.relation} · {languageLabel(selectedMember.preferredLanguage)}
-                    </p>
+              <>
+                <section className="space-y-4 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-lg font-semibold text-[#1F1A14]">
+                        {selectedMember.name}
+                      </h3>
+                      <p className="text-xs text-[#6B5E4C]">
+                        {selectedMember.relation} ·{' '}
+                        {languageLabel(selectedMember.preferredLanguage)}
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-[#FAF6EE] px-3 py-1 text-xs font-medium text-[#6B5E4C]">
+                      {formatDaysLabel(selectedMember.daysSinceLastCall)}
+                    </span>
                   </div>
-                  <span className="rounded-full bg-[#FAF6EE] px-3 py-1 text-xs font-medium text-[#6B5E4C]">
-                    {formatDaysLabel(selectedMember.daysSinceLastCall)}
-                  </span>
-                </div>
 
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    disabled={startingCall}
-                    onClick={handleStartCallFlow}
-                    className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
-                  >
-                    {startingCall
-                      ? 'Starting Call...'
-                      : activeCall?.session.memberId === selectedMember.id
-                        ? `Resume Call · ${selectedMember.name}`
-                        : `Call ${selectedMember.name}`}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowSparkPanel((v) => !v)}
-                    className="rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3.5 py-2.5 text-sm font-medium text-[#4A3F32]"
-                  >
-                    {showSparkPanel ? 'Hide Spark' : 'Send Chai Spark'}
-                  </button>
-                </div>
-
-                {!whisperScreenOpen &&
-                  activeCall &&
-                  activeCall.session.memberId === selectedMember.id && (
-                    <CallSessionBar
-                      key={activeCall.session.id}
-                      member={selectedMember}
-                      session={activeCall.session}
-                      stage="ready"
-                      speechLang={speechLang}
-                      passcode={passcode}
-                      onSkipWhisper={() => {}}
-                      onCallEnded={handleCallEnded}
-                      onCaptureSaved={(drop) => {
-                        setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
-                      }}
-                      onAuthError={handleApiFailure}
-                    />
+                  {cuesFull && (
+                    <div className="rounded-xl border border-[#D9822B]/40 bg-[#FFF8EE] p-3 text-xs text-[#8E430D]">
+                      All 5 cue slots are full (5 / 5). Delete 1 old cue below before recording a
+                      new voice note.
+                    </div>
                   )}
 
-                {showSparkPanel && (
-                  <div className="space-y-3 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3.5">
-                    <form onSubmit={handleCreateSpark} className="space-y-2">
-                      <input
-                        value={customQuestion}
-                        onChange={(e) => setCustomQuestion(e.target.value)}
-                        placeholder={`Optional question for ${selectedMember.name} (or auto-craft)`}
-                        maxLength={280}
-                        className="w-full rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
-                      />
-                      <button
-                        type="submit"
-                        disabled={creatingSpark}
-                        className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
-                      >
-                        {creatingSpark ? 'Creating Spark Audio...' : 'Generate Chai Spark Link'}
-                      </button>
-                    </form>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[
+                        { code: 'auto', label: 'Auto' },
+                        ...highlightedLangs.map((l) => ({ code: l.code, label: l.label })),
+                      ].map((opt) => (
+                        <button
+                          key={opt.code}
+                          type="button"
+                          onClick={() => setSpeechLang(opt.code)}
+                          className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                            speechLang === opt.code
+                              ? 'border-[#1F1A14] bg-[#1F1A14] text-white'
+                              : 'border-[#E8DEC8] bg-[#FAF6EE] text-[#4A3F32]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
 
-                    {createdSpark && (
-                      <div className="space-y-2 rounded-lg border border-[#E8DEC8] bg-white p-3">
-                        <p className="text-sm font-medium text-[#1F1A14]">
-                          {createdSpark.questionNative}
+                      <select
+                        aria-label="More spoken languages"
+                        value={otherLangs.some((l) => l.code === speechLang) ? speechLang : ''}
+                        onChange={(e) => {
+                          if (e.target.value) setSpeechLang(e.target.value);
+                        }}
+                        className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2 py-1.5 text-xs text-[#4A3F32]"
+                      >
+                        <option value="">More languages...</option>
+                        {otherLangs.map((l) => (
+                          <option key={l.code} value={l.code}>
+                            {l.label} · {l.nativeName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <VoiceRecorder
+                      disabled={!selectedMember || cuesFull}
+                      isSaving={isSavingDrop}
+                      onSave={handleSaveClip}
+                    />
+                  </div>
+
+                  {lastDrop && lastDrop.aboutMemberId === selectedMember.id && (
+                    <div className="space-y-1.5 rounded-xl border border-[#2E6F40]/25 bg-[#F2F9F4] p-3.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-[#2E6F40]">Saved!</span>
+                        <span className="text-[11px] text-[#557A5F]">
+                          {lastDrop.sourceLang}
+                          {lastDrop.usedFallback ? ' · Saaras fallback' : ' · Dictate'}
+                        </span>
+                      </div>
+                      <p className="text-sm leading-relaxed text-[#1F1A14]">{lastDrop.cleanText}</p>
+                      {lastDrop.sourceLang !== 'en-IN' &&
+                        lastDrop.englishCanonicalText &&
+                        lastDrop.englishCanonicalText !== lastDrop.cleanText && (
+                          <p className="text-xs text-[#546258]">
+                            (Translated) {lastDrop.englishCanonicalText}
+                          </p>
+                        )}
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-[#1F1A14]">Care Insights</span>
+                        {freshCare ? (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${selectedUrgency.pillClass}`}
+                          >
+                            {selectedUrgency.label}
+                            {freshCare.callNowProb != null
+                              ? ` · ${Math.round(freshCare.callNowProb * 100)}%`
+                              : ''}
+                          </span>
+                        ) : (
+                          careState && (
+                            <span className="rounded-full border border-[#E8DEC8] bg-white px-2 py-0.5 text-[11px] text-[#6B5E4C]">
+                              Recently called
+                            </span>
+                          )
+                        )}
+                        {selectedTone && (
+                          <span className="text-[11px] text-[#6B5E4C]">· {selectedTone}</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={refreshingRadarMemberId !== null}
+                        onClick={() => void handleRefreshRadar(selectedMember.id)}
+                        className="shrink-0 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1 text-[11px] font-medium text-[#4A3F32] disabled:opacity-50"
+                      >
+                        {refreshingRadarMemberId === selectedMember.id
+                          ? 'Scoring...'
+                          : 'Refresh Radar'}
+                      </button>
+                    </div>
+
+                    {!careState && (
+                      <p className="text-xs text-[#6B5E4C]">
+                        No Sarvam Prism score yet — record a note or tap Refresh Radar.
+                      </p>
+                    )}
+
+                    {careState?.quotedHealthRaw && (
+                      <div className="space-y-1 rounded-lg border border-[#E8DEC8] bg-white p-2.5">
+                        <p className="text-xs font-medium text-[#1F1A14]">
+                          “{careState.quotedHealthRaw}”
                         </p>
-                        {createdSpark.questionEnglish &&
-                          createdSpark.questionEnglish !== createdSpark.questionNative && (
-                            <p className="text-xs text-[#6B5E4C]">{createdSpark.questionEnglish}</p>
-                          )}
-                        <div className="flex gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => handleCopySparkLink(sparkShareUrl)}
-                            className="flex-1 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs font-semibold text-[#1F1A14]"
-                          >
-                            {copiedSpark ? 'Copied!' : 'Copy Link'}
-                          </button>
-                          <a
-                            href={whatsappHref}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex-1 rounded-lg bg-[#2E6F40] px-3 py-2 text-center text-xs font-semibold text-white"
-                          >
-                            Share on WhatsApp
-                          </a>
-                        </div>
+                        {careState.quotedHealthEnglish && (
+                          <p className="text-[11px] text-[#6B5E4C]">
+                            (Translated) {careState.quotedHealthEnglish}
+                          </p>
+                        )}
+                        <p className="text-[10px] text-[#8A7963]">
+                          From family note — not medical advice.
+                        </p>
                       </div>
                     )}
-                  </div>
-                )}
 
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {[
-                      { code: 'auto', label: 'Auto' },
-                      ...highlightedLangs.map((l) => ({ code: l.code, label: l.label })),
-                    ].map((opt) => (
-                      <button
-                        key={opt.code}
-                        type="button"
-                        onClick={() => setSpeechLang(opt.code)}
-                        className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
-                          speechLang === opt.code
-                            ? 'border-[#1F1A14] bg-[#1F1A14] text-white'
-                            : 'border-[#E8DEC8] bg-[#FAF6EE] text-[#4A3F32]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-
-                    <select
-                      aria-label="More spoken languages"
-                      value={otherLangs.some((l) => l.code === speechLang) ? speechLang : ''}
-                      onChange={(e) => {
-                        if (e.target.value) setSpeechLang(e.target.value);
-                      }}
-                      className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2 py-1.5 text-xs text-[#4A3F32]"
-                    >
-                      <option value="">More languages...</option>
-                      {otherLangs.map((l) => (
-                        <option key={l.code} value={l.code}>
-                          {l.label} · {l.nativeName}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <VoiceRecorder
-                    disabled={!selectedMember}
-                    isSaving={isSavingDrop}
-                    onSave={handleSaveClip}
-                  />
-                </div>
-
-                {actionError && (
-                  <p
-                    role="alert"
-                    className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs text-[#9B291B]"
-                  >
-                    {actionError}
-                  </p>
-                )}
-
-                {lastDrop && lastDrop.aboutMemberId === selectedMember.id && (
-                  <div className="space-y-1.5 rounded-xl border border-[#2E6F40]/25 bg-[#F2F9F4] p-3.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-[#2E6F40]">Saved!</span>
-                      <span className="text-[11px] text-[#557A5F]">
-                        {lastDrop.sourceLang}
-                        {lastDrop.usedFallback ? ' · Saaras fallback' : ' · Dictate'}
-                      </span>
-                    </div>
-                    <p className="text-sm leading-relaxed text-[#1F1A14]">{lastDrop.cleanText}</p>
-                    {lastDrop.sourceLang !== 'en-IN' &&
-                      lastDrop.englishCanonicalText &&
-                      lastDrop.englishCanonicalText !== lastDrop.cleanText && (
-                        <p className="text-xs text-[#546258]">
-                          (Translated) {lastDrop.englishCanonicalText}
-                        </p>
-                      )}
-                  </div>
-                )}
-
-                <div className="space-y-2.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-semibold text-[#1F1A14]">Care Insights</span>
-                      {freshCare ? (
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${selectedUrgency.pillClass}`}
-                        >
-                          {selectedUrgency.label}
-                          {freshCare.callNowProb != null
-                            ? ` · ${Math.round(freshCare.callNowProb * 100)}%`
-                            : ''}
-                        </span>
-                      ) : (
-                        careState && (
-                          <span className="rounded-full border border-[#E8DEC8] bg-white px-2 py-0.5 text-[11px] text-[#6B5E4C]">
-                            Recently called
-                          </span>
-                        )
-                      )}
-                      {selectedTone && (
-                        <span className="text-[11px] text-[#6B5E4C]">· {selectedTone}</span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={refreshingRadarMemberId !== null}
-                      onClick={() => void handleRefreshRadar(selectedMember.id)}
-                      className="shrink-0 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1 text-[11px] font-medium text-[#4A3F32] disabled:opacity-50"
-                    >
-                      {refreshingRadarMemberId === selectedMember.id ? 'Scoring...' : 'Refresh Radar'}
-                    </button>
-                  </div>
-
-                  {!careState && (
-                    <p className="text-xs text-[#6B5E4C]">
-                      No Sarvam Prism score yet — record a note or tap Refresh Radar.
-                    </p>
-                  )}
-
-                  {careState?.quotedHealthRaw && (
-                    <div className="space-y-1 rounded-lg border border-[#E8DEC8] bg-white p-2.5">
-                      <p className="text-xs font-medium text-[#1F1A14]">
-                        “{careState.quotedHealthRaw}”
-                      </p>
-                      {careState.quotedHealthEnglish && (
-                        <p className="text-[11px] text-[#6B5E4C]">
-                          (Translated) {careState.quotedHealthEnglish}
-                        </p>
-                      )}
-                      <p className="text-[10px] text-[#8A7963]">
-                        From family note — not medical advice.
-                      </p>
-                    </div>
-                  )}
-
-                  {careState && careState.pendingPromises.length > 0 && (
-                    <ul className="space-y-1.5">
-                      {careState.pendingPromises.map((promise, idx) => (
-                        <li
-                          key={`${idx}-${promise}`}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-2 text-xs text-[#1F1A14]"
-                        >
-                          <span>{promise}</span>
-                          <button
-                            type="button"
-                            disabled={resolvingPromiseKey !== null}
-                            onClick={() => void handleResolvePromise(selectedMember.id, idx)}
-                            className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                    {careState && careState.pendingPromises.length > 0 && (
+                      <ul className="space-y-1.5">
+                        {careState.pendingPromises.map((promise, idx) => (
+                          <li
+                            key={`${idx}-${promise}`}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-2 text-xs text-[#1F1A14]"
                           >
-                            {resolvingPromiseKey === `${selectedMember.id}:${idx}` ? '...' : 'Done'}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </section>
-            )}
+                            <span>{promise}</span>
+                            <button
+                              type="button"
+                              disabled={resolvingPromiseKey !== null}
+                              onClick={() => void handleResolvePromise(selectedMember.id, idx)}
+                              className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                            >
+                              {resolvingPromiseKey === `${selectedMember.id}:${idx}` ? '...' : 'Done'}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </section>
 
-            {selectedMember &&
-              (selectedMember.hasWhisper || selectedMember.whisperText || isRefreshingWhisper) && (
                 <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-sm font-semibold text-[#1F1A14]">
-                      10s Pre-Call Whisper for {selectedMember.name}
+                      Active Conversation Cues ({recentDrops.length} / {MAX_CUES})
                     </h3>
                     <select
                       aria-label="Whisper playback language"
@@ -1033,7 +1421,7 @@ function WingmanApp() {
                       onChange={(e) => setWhisperLang(e.target.value)}
                       className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2 py-1 text-xs text-[#4A3F32]"
                     >
-                      <option value="">Contact default ({selectedMember.preferredLanguage})</option>
+                      <option value="">Whisper ({selectedMember.preferredLanguage})</option>
                       {SARVAM_LANGUAGES.map((l) => (
                         <option key={l.code} value={l.code}>
                           {l.label}
@@ -1042,100 +1430,82 @@ function WingmanApp() {
                     </select>
                   </div>
 
-                  {isRefreshingWhisper && (
-                    <p className="text-xs font-medium text-[#B85D19]">Refreshing whisper audio...</p>
-                  )}
-
-                  {selectedMember.whisperText && (
-                    <p className="text-sm leading-relaxed text-[#3B3227]">
-                      {selectedMember.whisperText}
+                  {recentDrops.length === 0 ? (
+                    <p className="text-xs text-[#6B5E4C]">
+                      No saved cues yet — record up to 5 short notes above.
                     </p>
+                  ) : (
+                    <ul className="space-y-2.5">
+                      {recentDrops.map((drop) => {
+                        const rawDisplay = drop.rawTranscript || drop.cleanText;
+                        return (
+                          <li
+                            key={drop.id}
+                            className="space-y-1.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B5E4C]">
+                              <div className="flex items-center gap-1.5">
+                                <span>{drop.sourceLang}</span>
+                                <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#B85D19]">
+                                  {formatDropKindBadge(drop.kind)}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={deletingDropId === drop.id}
+                                onClick={() => void handleDeleteCue(drop.id)}
+                                className="rounded border border-[#E8DEC8] bg-white px-2 py-0.5 text-[11px] font-medium text-[#9B291B] disabled:opacity-50"
+                              >
+                                {deletingDropId === drop.id ? 'Deleting...' : '🗑️ Delete'}
+                              </button>
+                            </div>
+                            <p className="text-sm leading-relaxed text-[#1F1A14]">{rawDisplay}</p>
+                            {drop.sourceLang !== 'en-IN' &&
+                              drop.englishCanonicalText &&
+                              drop.englishCanonicalText !== rawDisplay && (
+                                <p className="text-xs text-[#6B5E4C]">
+                                  (Translated) {drop.englishCanonicalText}
+                                </p>
+                              )}
+                          </li>
+                        );
+                      })}
+                    </ul>
                   )}
 
-                  {selectedMember.hasWhisper ? (
-                    <div className="space-y-2">
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={handlePlayWhisper}
-                          className="flex-1 rounded-xl bg-[#1F1A14] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99]"
-                        >
-                          Play 10s Whisper
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isRefreshingWhisper}
-                          onClick={() =>
-                            triggerWhisperRefresh(selectedMember.id, whisperLang || undefined)
-                          }
-                          className="rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2.5 text-xs font-medium text-[#4A3F32] disabled:opacity-50"
-                        >
-                          Refresh
-                        </button>
-                      </div>
-
-                      <audio
-                        ref={whisperAudioRef}
-                        crossOrigin="anonymous"
-                        controls
-                        playsInline
-                        preload="metadata"
-                        src={whisperPlayableUrl ?? undefined}
-                        className="w-full"
-                      />
-                    </div>
-                  ) : (
-                    !isRefreshingWhisper && (
+                  {(selectedMember.hasWhisper || isRefreshingWhisper) && (
+                    <div className="flex items-center justify-between gap-2 border-t border-[#E8DEC8] pt-3">
+                      <span className="text-xs text-[#6B5E4C]">
+                        {isRefreshingWhisper
+                          ? 'Refreshing 10s whisper audio...'
+                          : '10s whisper audio cached'}
+                      </span>
                       <button
                         type="button"
+                        disabled={isRefreshingWhisper}
                         onClick={() =>
                           triggerWhisperRefresh(selectedMember.id, whisperLang || undefined)
                         }
-                        className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-4 py-2.5 text-xs font-semibold text-[#1F1A14]"
+                        className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-1.5 text-xs font-medium text-[#4A3F32] disabled:opacity-50"
                       >
-                        Synthesize 10s Whisper Audio
+                        Refresh Whisper
                       </button>
-                    )
+                    </div>
                   )}
                 </section>
-              )}
-
-            {selectedMember && recentDrops.length > 0 && (
-              <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
-                <h3 className="text-sm font-semibold text-[#1F1A14]">
-                  Recent Notes for {selectedMember.name}
-                </h3>
-                <ul className="space-y-2.5">
-                  {recentDrops.slice(0, 3).map((drop) => {
-                    const rawDisplay = drop.rawTranscript || drop.cleanText;
-                    return (
-                      <li
-                        key={drop.id}
-                        className="space-y-1 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B5E4C]">
-                          <span>{drop.sourceLang}</span>
-                          {drop.kind !== 'note' && (
-                            <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#B85D19]">
-                              {formatDropKindBadge(drop.kind)}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-sm leading-relaxed text-[#1F1A14]">{rawDisplay}</p>
-                        {drop.sourceLang !== 'en-IN' &&
-                          drop.englishCanonicalText &&
-                          drop.englishCanonicalText !== rawDisplay && (
-                            <p className="text-xs text-[#6B5E4C]">
-                              (Translated) {drop.englishCanonicalText}
-                            </p>
-                          )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
+              </>
             )}
-          </>
+          </div>
+        )}
+
+        {tab === 'spark' && (
+          <ChaiSparkTab
+            auth={auth}
+            members={sortedMembers}
+            groups={groups}
+            selectedMemberId={selectedId}
+            onAuthError={handleApiFailure}
+          />
         )}
       </main>
     </div>

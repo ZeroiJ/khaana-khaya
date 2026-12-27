@@ -2,8 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkRateLimit,
+  hashTokenSha256,
   isValidSparkToken,
   MAX_AUDIO_BYTES,
+  MAX_CONTACTS_PER_CIRCLE,
+  MAX_CUES_PER_MEMBER,
+  MAX_GROUP_MEMBERS,
+  MAX_GROUPS_PER_CIRCLE,
   parseByteRange,
   parseJsonSafely,
   parseSegmentIndex,
@@ -12,6 +17,11 @@ import {
   validateAudioUpload,
   validateCallDropSession,
   validateCallStartInput,
+  validateCircleCreateInput,
+  validateCircleLoginInput,
+  validateCoveredCueIds,
+  validateCueReplaceInput,
+  validateGroupJoinInput,
   validateMemberInput,
   validateResolvePromiseInput,
   validateSourceLang,
@@ -221,4 +231,58 @@ test('getCalmSpeaker maps all 11 Sarvam languages and or-IN to calm conversation
   assert.equal(getCalmSpeaker('mr-IN'), 'ishita_mr_conversational');
   assert.equal(getCalmSpeaker('or-IN'), 'rashmita_or_companion');
   assert.equal(getCalmSpeaker('od-IN'), 'rashmita_or_companion');
+});
+
+test('v0.5.0 quotas and circle/group/cue validators enforce bounds', async () => {
+  assert.equal(MAX_CONTACTS_PER_CIRCLE, 5);
+  assert.equal(MAX_GROUPS_PER_CIRCLE, 2);
+  assert.equal(MAX_GROUP_MEMBERS, 12);
+  assert.equal(MAX_CUES_PER_MEMBER, 5);
+
+  assert.equal(validateCircleCreateInput({ ownerName: '' }).ok, false);
+  assert.deepEqual(validateCircleCreateInput({ ownerName: ' Sujal ' }), {
+    ok: true,
+    ownerName: 'Sujal',
+  });
+
+  assert.equal(validateCircleLoginInput({ creatorKey: 'short' }).ok, false);
+  assert.equal(
+    validateCircleLoginInput({ creatorKey: 'khaya-1234567890abcdef' }).ok,
+    true,
+  );
+
+  assert.equal(validateGroupJoinInput({ displayName: '', preferredLanguage: 'hi-IN' }).ok, false);
+  assert.equal(
+    validateGroupJoinInput({ displayName: 'Buaji', preferredLanguage: 'xx-XX' }).ok,
+    false,
+  );
+  assert.deepEqual(
+    validateGroupJoinInput({ displayName: ' Buaji ', preferredLanguage: 'or-IN' }),
+    { ok: true, displayName: 'Buaji', preferredLanguage: 'od-IN' },
+  );
+
+  const h1 = await hashTokenSha256('khaya-test-secret');
+  const h2 = await hashTokenSha256('khaya-test-secret');
+  const h3 = await hashTokenSha256('khaya-other-secret');
+  assert.equal(h1.length, 64);
+  assert.equal(h1, h2);
+  assert.notEqual(h1, h3);
+
+  assert.deepEqual(
+    validateCoveredCueIds(['cue-2', 'cue-999', 'cue-2', 'cue-1'], ['cue-1', 'cue-2']),
+    ['cue-2', 'cue-1'],
+  );
+  assert.deepEqual(validateCoveredCueIds('bad', ['cue-1']), []);
+
+  assert.equal(validateCueReplaceInput({ deleteDropId: '' }).ok, false);
+  const replaceOk = validateCueReplaceInput({
+    deleteDropId: ' drop-old ',
+    draft: { cleanText: ' Asked about Maa medicine ', sourceLang: 'or-IN' },
+  });
+  assert.equal(replaceOk.ok, true);
+  if (replaceOk.ok) {
+    assert.equal(replaceOk.deleteDropId, 'drop-old');
+    assert.equal(replaceOk.draft.sourceLang, 'od-IN');
+    assert.equal(replaceOk.draft.englishCanonicalText, 'Asked about Maa medicine');
+  }
 });

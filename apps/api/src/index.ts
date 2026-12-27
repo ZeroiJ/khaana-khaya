@@ -15,13 +15,18 @@ import {
   generateAddaEpisodeScript,
   generateSparkQuestion,
   generateWhisperScript,
+  matchCoveredCues,
   scoreCareRadarWithPrism,
   synthesizeWhisperMp3,
   translateText,
 } from './lib/sarvam.ts';
 import {
   checkRateLimit,
+  hashTokenSha256,
   isValidSparkToken,
+  MAX_CONTACTS_PER_CIRCLE,
+  MAX_CUES_PER_MEMBER,
+  MAX_GROUP_MEMBERS,
   parseByteRange,
   parseJsonSafely,
   parseSegmentIndex,
@@ -30,6 +35,10 @@ import {
   validateAudioUpload,
   validateCallDropSession,
   validateCallStartInput,
+  validateCircleCreateInput,
+  validateCircleLoginInput,
+  validateCueReplaceInput,
+  validateGroupJoinInput,
   validateMemberInput,
   validateResolvePromiseInput,
   validateSourceLang,
@@ -41,6 +50,11 @@ export interface Env {
   SARVAM_API_KEY: string;
   APP_PASSCODE?: string;
   ALLOWED_ORIGINS?: string;
+}
+
+interface AppVars {
+  circleId: string;
+  ownerName: string;
 }
 
 interface MemberRow {
@@ -83,6 +97,23 @@ interface DropRow {
   created_at: number;
 }
 
+interface SparkGroupRow {
+  id: string;
+  circle_id: string;
+  group_type: string;
+  name: string;
+  join_token: string;
+  created_at: number;
+}
+
+interface GroupMemberRow {
+  id: string;
+  group_id: string;
+  display_name: string;
+  preferred_language: string;
+  joined_at: number;
+}
+
 // shortcut: per-isolate in-memory fixed-window limiters reset on cold start; add Cloudflare WAF rate-limiting rules in prod
 const mutationBuckets = new Map<string, RateBucketEntry>();
 const sparkReadBuckets = new Map<string, RateBucketEntry>();
@@ -98,7 +129,7 @@ function isAllowedOrigin(origin: string, allowedList?: string): boolean {
   return extras.includes(origin);
 }
 
-function getClientIp(c: Context<{ Bindings: Env }>): string {
+function getClientIp(c: Context<{ Bindings: Env; Variables: AppVars }>): string {
   return (
     c.req.header('cf-connecting-ip') ??
     c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
@@ -109,7 +140,7 @@ function getClientIp(c: Context<{ Bindings: Env }>): string {
 function rateLimitByIp(
   buckets: Map<string, RateBucketEntry>,
   limit: number,
-): MiddlewareHandler<{ Bindings: Env }> {
+): MiddlewareHandler<{ Bindings: Env; Variables: AppVars }> {
   return async (c, next) => {
     const rate = checkRateLimit(buckets, getClientIp(c), limit, RATE_LIMIT_WINDOW_MS);
     if (!rate.allowed) {
@@ -120,7 +151,7 @@ function rateLimitByIp(
   };
 }
 
-function checkAppPasscode(c: Context<{ Bindings: Env }>): Response | null {
+function checkAppPasscode(c: Context<{ Bindings: Env; Variables: AppVars }>): Response | null {
   const expected = (c.env.APP_PASSCODE ?? '').trim();
   if (expected.length > 0) {
     const provided = (c.req.header('X-App-Passcode') ?? '').trim();
@@ -131,23 +162,52 @@ function checkAppPasscode(c: Context<{ Bindings: Env }>): Response | null {
   return null;
 }
 
-const requireAppPasscode: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
+const resolveCircleContext: MiddlewareHandler<{ Bindings: Env; Variables: AppVars }> = async (
+  c,
+  next,
+) => {
+  const circleKey = (c.req.header('X-Circle-Key') ?? '').trim();
+  if (circleKey) {
+    const tokenHash = await hashTokenSha256(circleKey);
+    const circle = await c.env.DB.prepare(
+      'SELECT id, owner_name FROM circles WHERE token_hash = ?',
+    )
+      .bind(tokenHash)
+      .first<{ id: string; owner_name: string }>();
+
+    if (!circle) {
+      return c.json({ error: 'Invalid creator key.' }, 401);
+    }
+    c.set('circleId', circle.id);
+    c.set('ownerName', circle.owner_name);
+    await next();
+    return;
+  }
+
   const rejected = checkAppPasscode(c);
   if (rejected) return rejected;
+
+  c.set('circleId', 'default');
+  c.set('ownerName', 'Demo Circle');
   await next();
 };
 
-const guardRead = requireAppPasscode;
+const guardRead = resolveCircleContext;
 const mutationRateLimit = rateLimitByIp(mutationBuckets, 25);
 
-const guardMutation: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
-  const rejected = checkAppPasscode(c);
-  if (rejected) return rejected;
-  return mutationRateLimit(c, next);
+const guardMutation: MiddlewareHandler<{ Bindings: Env; Variables: AppVars }> = async (
+  c,
+  next,
+) => {
+  return resolveCircleContext(c, () => mutationRateLimit(c, next) as Promise<void>);
 };
 
-async function ensureStarterMembers(db: D1Database): Promise<void> {
-  const existing = await db.prepare('SELECT id FROM members LIMIT 1').first<{ id: string }>();
+async function ensureStarterMembers(db: D1Database, circleId: string): Promise<void> {
+  if (circleId !== 'default') return;
+  const existing = await db
+    .prepare('SELECT id FROM members WHERE circle_id = ? LIMIT 1')
+    .bind('default')
+    .first<{ id: string }>();
   if (existing) return;
 
   const now = Date.now();
@@ -188,6 +248,66 @@ async function ensureStarterMembers(db: D1Database): Promise<void> {
         .bind(s.id, 'default', s.name, s.relation, s.phone, s.lang, s.lastCalledAt, now),
     ),
   );
+}
+
+async function ensureCircleGroups(db: D1Database, circleId: string): Promise<SparkGroupRow[]> {
+  const { results } = await db
+    .prepare(
+      'SELECT id, circle_id, group_type, name, join_token, created_at FROM spark_groups WHERE circle_id = ? ORDER BY created_at ASC',
+    )
+    .bind(circleId)
+    .all<SparkGroupRow>();
+
+  const hasFamily = results.some((g) => g.group_type === 'family');
+  const hasFriends = results.some((g) => g.group_type === 'friends');
+  if (hasFamily && hasFriends) return results;
+
+  const now = Date.now();
+  const inserts: D1PreparedStatement[] = [];
+  if (!hasFamily) {
+    inserts.push(
+      db
+        .prepare(
+          'INSERT OR IGNORE INTO spark_groups (id, circle_id, group_type, name, join_token, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .bind(
+          `grp-${circleId}-family`,
+          circleId,
+          'family',
+          'Family Group',
+          crypto.randomUUID(),
+          now,
+        ),
+    );
+  }
+  if (!hasFriends) {
+    inserts.push(
+      db
+        .prepare(
+          'INSERT OR IGNORE INTO spark_groups (id, circle_id, group_type, name, join_token, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .bind(
+          `grp-${circleId}-friends`,
+          circleId,
+          'friends',
+          'Friends Group',
+          crypto.randomUUID(),
+          now + 1,
+        ),
+    );
+  }
+
+  if (inserts.length > 0) {
+    await db.batch(inserts);
+    const refreshed = await db
+      .prepare(
+        'SELECT id, circle_id, group_type, name, join_token, created_at FROM spark_groups WHERE circle_id = ? ORDER BY created_at ASC',
+      )
+      .bind(circleId)
+      .all<SparkGroupRow>();
+    return refreshed.results;
+  }
+  return results;
 }
 
 function serializeMember(row: MemberRow) {
@@ -277,7 +397,7 @@ async function refreshWhisperForMember(
     .prepare(
       `SELECT clean_text, english_canonical_text
        FROM voice_drops
-       WHERE about_member_id = ?
+       WHERE about_member_id = ? AND group_id IS NULL
        ORDER BY created_at DESC
        LIMIT 5`,
     )
@@ -326,7 +446,7 @@ async function refreshRadarForMember(
     .prepare(
       `SELECT id, kind, raw_transcript, clean_text, english_canonical_text
        FROM voice_drops
-       WHERE about_member_id = ?
+       WHERE about_member_id = ? AND group_id IS NULL
        ORDER BY created_at DESC
        LIMIT 6`,
     )
@@ -403,7 +523,7 @@ async function refreshRadarForMember(
 }
 
 function scheduleMemberRefresh(
-  c: Context<{ Bindings: Env }>,
+  c: Context<{ Bindings: Env; Variables: AppVars }>,
   member: MemberBase,
   opts: { whisper: boolean; radar: boolean } = { whisper: true, radar: true },
 ) {
@@ -471,14 +591,15 @@ async function insertVoiceDrop(
     sourceLang: string;
     englishCanonicalText: string;
     kind: string;
+    groupId?: string | null;
     createdAt: number;
   },
 ) {
   await db
     .prepare(
       `INSERT INTO voice_drops
-       (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, group_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       params.id,
@@ -489,19 +610,135 @@ async function insertVoiceDrop(
       params.sourceLang,
       params.englishCanonicalText,
       params.kind,
+      params.groupId ?? null,
       params.createdAt,
     )
     .run();
 }
 
-const app = new Hono<{ Bindings: Env }>();
+async function loadAddaEpisode(
+  db: D1Database,
+  circleId: string,
+  groupId: string | null,
+) {
+  const row = groupId
+    ? await db
+        .prepare(
+          'SELECT id, circle_id, group_id, target_lang, title, segments_json, created_at FROM adda_episodes WHERE circle_id = ? AND group_id = ? ORDER BY created_at DESC LIMIT 1',
+        )
+        .bind(circleId, groupId)
+        .first<{
+          id: string;
+          circle_id: string;
+          group_id: string | null;
+          target_lang: string;
+          title: string;
+          segments_json: string;
+          created_at: number;
+        }>()
+    : await db
+        .prepare(
+          'SELECT id, circle_id, group_id, target_lang, title, segments_json, created_at FROM adda_episodes WHERE circle_id = ? AND group_id IS NULL ORDER BY created_at DESC LIMIT 1',
+        )
+        .bind(circleId)
+        .first<{
+          id: string;
+          circle_id: string;
+          group_id: string | null;
+          target_lang: string;
+          title: string;
+          segments_json: string;
+          created_at: number;
+        }>();
+
+  if (!row) return null;
+
+  const drafts = parseJsonSafely<AddaSegmentDraft[]>(row.segments_json) ?? [];
+  const { results: prepared } = await db
+    .prepare(
+      `SELECT idx, text_native, CASE WHEN audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_audio
+       FROM adda_segments WHERE episode_id = ? ORDER BY idx ASC`,
+    )
+    .bind(row.id)
+    .all<{ idx: number; text_native: string; has_audio: number }>();
+
+  const preparedMap = new Map(prepared.map((p) => [p.idx, p]));
+  return {
+    id: row.id,
+    groupId: row.group_id,
+    targetLang: row.target_lang,
+    title: row.title,
+    createdAt: row.created_at,
+    segments: drafts.map((seg, idx) => {
+      const prep = preparedMap.get(idx);
+      return {
+        idx,
+        speakerLabel: seg.speakerLabel,
+        memberName: seg.memberName,
+        textEnglish: seg.textEnglish,
+        textNative: prep?.text_native ?? null,
+        hasAudio: Boolean(prep?.has_audio),
+      };
+    }),
+  };
+}
+
+async function prepareAddaSegmentForEpisode(
+  db: D1Database,
+  apiKey: string,
+  episode: { id: string; target_lang: string; segments_json: string },
+  rawIdx: string,
+): Promise<
+  | { ok: true; idx: number; textNative: string; cached: boolean }
+  | { ok: false; status: 400; error: string }
+> {
+  const segments = parseJsonSafely<AddaSegmentDraft[]>(episode.segments_json) ?? [];
+  const idx = parseSegmentIndex(rawIdx, segments.length);
+  if (idx === null) return { ok: false, status: 400, error: 'Invalid segment index.' };
+
+  const existing = await db
+    .prepare(
+      `SELECT text_native, CASE WHEN audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_audio
+       FROM adda_segments WHERE episode_id = ? AND idx = ?`,
+    )
+    .bind(episode.id, idx)
+    .first<{ text_native: string; has_audio: number }>();
+
+  if (existing && existing.has_audio) {
+    return { ok: true, idx, textNative: existing.text_native, cached: true };
+  }
+
+  const seg = segments[idx];
+  const targetLang = normalizeLanguageCode(episode.target_lang);
+  const textNative =
+    targetLang === 'en-IN' ? seg.textEnglish : await translateText(apiKey, seg.textEnglish, targetLang);
+
+  const audioMp3 = await synthesizeWhisperMp3(apiKey, textNative, targetLang);
+  const updatedAt = Date.now();
+
+  await db
+    .prepare(
+      `INSERT INTO adda_segments (episode_id, idx, text_native, audio_mp3, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(episode_id, idx) DO UPDATE SET
+         text_native = excluded.text_native,
+         audio_mp3 = excluded.audio_mp3,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(episode.id, idx, textNative, audioMp3, updatedAt)
+    .run();
+
+  return { ok: true, idx, textNative, cached: false };
+}
+
+const app = new Hono<{ Bindings: Env; Variables: AppVars }>();
 
 app.use(
   '/api/*',
   cors({
     origin: (origin, c) => (isAllowedOrigin(origin, c.env.ALLOWED_ORIGINS) ? origin : undefined),
-    allowMethods: ['GET', 'POST', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'X-App-Passcode'],
+    allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'X-App-Passcode', 'X-Circle-Key'],
     exposeHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges'],
     maxAge: 86400,
   }),
@@ -516,8 +753,79 @@ app.get('/api/health', async (c) => {
   });
 });
 
+app.post('/api/auth/create', mutationRateLimit, async (c) => {
+  const rejected = checkAppPasscode(c);
+  if (rejected) return rejected;
+
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateCircleCreateInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const circleId = `circle-${crypto.randomUUID().slice(0, 8)}`;
+  const creatorKey = `khaya-${crypto.randomUUID().replace(/-/g, '')}`;
+  const tokenHash = await hashTokenSha256(creatorKey);
+  const now = Date.now();
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      'INSERT INTO circles (id, owner_name, token_hash, created_at) VALUES (?, ?, ?, ?)',
+    ).bind(circleId, parsed.ownerName, tokenHash, now),
+    c.env.DB.prepare(
+      'INSERT INTO spark_groups (id, circle_id, group_type, name, join_token, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).bind(`grp-${circleId}-family`, circleId, 'family', 'Family Group', crypto.randomUUID(), now),
+    c.env.DB.prepare(
+      'INSERT INTO spark_groups (id, circle_id, group_type, name, join_token, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).bind(
+      `grp-${circleId}-friends`,
+      circleId,
+      'friends',
+      'Friends Group',
+      crypto.randomUUID(),
+      now + 1,
+    ),
+  ]);
+
+  return c.json(
+    {
+      ok: true,
+      circleId,
+      ownerName: parsed.ownerName,
+      creatorKey,
+    },
+    201,
+  );
+});
+
+app.post('/api/auth/login', mutationRateLimit, async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateCircleLoginInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 401);
+
+  const tokenHash = await hashTokenSha256(parsed.creatorKey);
+  const circle = await c.env.DB.prepare(
+    'SELECT id, owner_name FROM circles WHERE token_hash = ?',
+  )
+    .bind(tokenHash)
+    .first<{ id: string; owner_name: string }>();
+
+  if (!circle) {
+    return c.json({ error: 'Invalid creator key.' }, 401);
+  }
+
+  return c.json({
+    ok: true,
+    circleId: circle.id,
+    ownerName: circle.owner_name,
+  });
+});
+
 app.get('/api/members', guardRead, async (c) => {
-  await ensureStarterMembers(c.env.DB);
+  const circleId = c.get('circleId');
+  await ensureStarterMembers(c.env.DB, circleId);
   const { results } = await c.env.DB.prepare(
     `SELECT
        m.id, m.circle_id, m.name, m.relation, m.phone_number, m.preferred_language,
@@ -530,18 +838,36 @@ app.get('/api/members', guardRead, async (c) => {
      FROM members m
      LEFT JOIN whispers w ON w.member_id = m.id
      LEFT JOIN care_states cs ON cs.member_id = m.id
+     WHERE m.circle_id = ?
      ORDER BY m.created_at ASC`,
-  ).all<MemberRow>();
+  )
+    .bind(circleId)
+    .all<MemberRow>();
 
-  return c.json({ members: sortMembersByUrgency(results.map(serializeMember)) });
+  return c.json({
+    circleId,
+    ownerName: c.get('ownerName'),
+    members: sortMembersByUrgency(results.map(serializeMember)),
+  });
 });
 
 app.post('/api/members', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
 
   const parsed = validateMemberInput(body);
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const countRow = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM members WHERE circle_id = ?',
+  )
+    .bind(circleId)
+    .first<{ cnt: number }>();
+
+  if ((countRow?.cnt ?? 0) >= MAX_CONTACTS_PER_CIRCLE) {
+    return c.json({ error: `Contact limit reached (${MAX_CONTACTS_PER_CIRCLE}/${MAX_CONTACTS_PER_CIRCLE}).` }, 400);
+  }
 
   const id = `member-${crypto.randomUUID().slice(0, 8)}`;
   const now = Date.now();
@@ -550,7 +876,7 @@ app.post('/api/members', guardMutation, async (c) => {
   )
     .bind(
       id,
-      'default',
+      circleId,
       parsed.data.name,
       parsed.data.relation,
       parsed.data.phoneNumber,
@@ -565,7 +891,7 @@ app.post('/api/members', guardMutation, async (c) => {
       ok: true,
       member: {
         id,
-        circleId: 'default',
+        circleId,
         ...parsed.data,
         lastCalledAt: null,
         daysSinceLastCall: null,
@@ -580,12 +906,36 @@ app.post('/api/members', guardMutation, async (c) => {
 });
 
 app.post('/api/demo/seed', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const prefix = circleId === 'default' ? '' : `${circleId}:`;
   const now = Date.now();
   const dayMs = 86_400_000;
 
+  const demoIds = [
+    `${prefix}member-maa`,
+    `${prefix}member-dadi`,
+    `${prefix}member-papa`,
+    `${prefix}member-bestie`,
+  ];
+
+  const nonDemoRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM members WHERE circle_id = ? AND id NOT IN (?, ?, ?, ?)`,
+  )
+    .bind(circleId, demoIds[0], demoIds[1], demoIds[2], demoIds[3])
+    .first<{ cnt: number }>();
+
+  if ((nonDemoRow?.cnt ?? 0) + demoIds.length > MAX_CONTACTS_PER_CIRCLE) {
+    return c.json(
+      {
+        error: `Demo Family needs 4 slots (max ${MAX_CONTACTS_PER_CIRCLE} contacts). Remove extra contacts first.`,
+      },
+      400,
+    );
+  }
+
   const demoMembers = [
     {
-      id: 'member-maa',
+      id: demoIds[0],
       name: 'Maa',
       relation: 'Mother',
       phone: '+919820011221',
@@ -594,7 +944,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       createdAt: now - 10_000,
     },
     {
-      id: 'member-dadi',
+      id: demoIds[1],
       name: 'Dadi',
       relation: 'Grandmother',
       phone: '+919820011222',
@@ -603,7 +953,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       createdAt: now - 9_000,
     },
     {
-      id: 'member-papa',
+      id: demoIds[2],
       name: 'Papa',
       relation: 'Father',
       phone: '+919820011223',
@@ -612,7 +962,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       createdAt: now - 8_000,
     },
     {
-      id: 'member-bestie',
+      id: demoIds[3],
       name: 'Best Friend',
       relation: 'Friend',
       phone: '+919820011224',
@@ -624,18 +974,19 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
 
   const demoDrops = [
     {
-      id: 'demo-drop-maa',
-      memberId: 'member-maa',
+      id: `${prefix}demo-drop-maa`,
+      memberId: demoIds[0],
       raw: 'माँ ने नया प्रेशर कुकर मंगवाया था और बालकनी के पौधों के बारे में पूछ रही थीं।',
       clean: 'माँ ने नया प्रेशर कुकर मंगवाया था और बालकनी के पौधों के बारे में पूछ रही थीं।',
       lang: 'hi-IN',
-      english: 'Maa asked about getting a new pressure cooker and wanted to talk about the balcony plants.',
+      english:
+        'Maa asked about getting a new pressure cooker and wanted to talk about the balcony plants.',
       kind: 'note',
       createdAt: now - 6 * 3_600_000,
     },
     {
-      id: 'demo-drop-dadi',
-      memberId: 'member-dadi',
+      id: `${prefix}demo-drop-dadi`,
+      memberId: demoIds[1],
       raw: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
       clean: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
       lang: 'mr-IN',
@@ -644,8 +995,8 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       createdAt: now - 5 * 3_600_000,
     },
     {
-      id: 'demo-drop-papa',
-      memberId: 'member-papa',
+      id: `${prefix}demo-drop-papa`,
+      memberId: demoIds[2],
       raw: 'Book Friday Pune train tickets for Papa',
       clean: 'Book Friday Pune train tickets for Papa',
       lang: 'hi-IN',
@@ -654,12 +1005,13 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       createdAt: now - 4 * 3_600_000,
     },
     {
-      id: 'demo-drop-bestie',
-      memberId: 'member-bestie',
+      id: `${prefix}demo-drop-bestie`,
+      memberId: demoIds[3],
       raw: 'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
       clean: 'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
       lang: 'en-IN',
-      english: 'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
+      english:
+        'Still need to plan the Lonavala weekend trek and check how the new flat setup is going.',
       kind: 'note',
       createdAt: now - 3 * 3_600_000,
     },
@@ -667,26 +1019,26 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
 
   const demoWhispers = [
     {
-      memberId: 'member-maa',
+      memberId: demoIds[0],
       text: 'माँ से पूछो नया प्रेशर कुकर मिल गया क्या। बालकनी के पौधों का हाल भी सुन लेना।',
     },
     {
-      memberId: 'member-dadi',
+      memberId: demoIds[1],
       text: 'आजीला गुडघ्याचे दुखणे आणि औषध वेळेवर घेतले का ते प्रेमाने विचारा. त्यांचा आवाज ऐकून त्यांना खूप छान वाटेल.',
     },
     {
-      memberId: 'member-papa',
+      memberId: demoIds[2],
       text: 'पापा से पुणे ट्रेन टिकट के बारे में बात कर लेना। प्यार से उनका हालचाल भी पूछना।',
     },
     {
-      memberId: 'member-bestie',
+      memberId: demoIds[3],
       text: 'Ask how the new flat setup is settling in. Check if the Lonavala weekend trek is still on.',
     },
   ];
 
   const demoCareStates = [
     {
-      memberId: 'member-dadi',
+      memberId: demoIds[1],
       healthRaw: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
       healthEnglish: 'Knee has been aching a bit since Tuesday, though I took medicine.',
       promisesJson: '[]',
@@ -695,7 +1047,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       prob: 0.91,
     },
     {
-      memberId: 'member-papa',
+      memberId: demoIds[2],
       healthRaw: null,
       healthEnglish: null,
       promisesJson: '["Book Friday Pune train tickets for Papa"]',
@@ -704,7 +1056,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       prob: 0.74,
     },
     {
-      memberId: 'member-maa',
+      memberId: demoIds[0],
       healthRaw: null,
       healthEnglish: null,
       promisesJson: '[]',
@@ -713,7 +1065,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       prob: 0.32,
     },
     {
-      memberId: 'member-bestie',
+      memberId: demoIds[3],
       healthRaw: null,
       healthEnglish: null,
       promisesJson: '[]',
@@ -723,7 +1075,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
     },
   ];
 
-  const statements: D1PreparedStatement[] = [
+  await c.env.DB.batch([
     ...demoMembers.map((m) =>
       c.env.DB.prepare(
         `INSERT INTO members (id, circle_id, name, relation, phone_number, preferred_language, last_called_at, created_at)
@@ -734,12 +1086,12 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
            phone_number = excluded.phone_number,
            preferred_language = excluded.preferred_language,
            last_called_at = excluded.last_called_at`,
-      ).bind(m.id, 'default', m.name, m.relation, m.phone, m.lang, m.lastCalledAt, m.createdAt),
+      ).bind(m.id, circleId, m.name, m.relation, m.phone, m.lang, m.lastCalledAt, m.createdAt),
     ),
     ...demoDrops.map((d) =>
       c.env.DB.prepare(
-        `INSERT INTO voice_drops (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO voice_drops (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, group_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
          ON CONFLICT(id) DO UPDATE SET
            raw_transcript = excluded.raw_transcript,
            clean_text = excluded.clean_text,
@@ -781,23 +1133,23 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
         now,
       ),
     ),
-  ];
+  ]);
 
-  await c.env.DB.batch(statements);
   return c.json({ ok: true, seededMembers: demoMembers.length });
 });
 
 app.get('/api/members/:id/drops', guardRead, async (c) => {
+  const circleId = c.get('circleId');
   const memberId = c.req.param('id');
-  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
-    .bind(memberId)
+  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ? AND circle_id = ?')
+    .bind(memberId, circleId)
     .first<{ id: string }>();
   if (!member) return c.json({ error: 'Member not found.' }, 404);
 
   const { results } = await c.env.DB.prepare(
     `SELECT id, author_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, created_at
      FROM voice_drops
-     WHERE about_member_id = ?
+     WHERE about_member_id = ? AND group_id IS NULL
      ORDER BY created_at DESC
      LIMIT 5`,
   )
@@ -819,7 +1171,8 @@ app.get('/api/members/:id/drops', guardRead, async (c) => {
 });
 
 app.post('/api/drops', guardMutation, async (c) => {
-  await ensureStarterMembers(c.env.DB);
+  const circleId = c.get('circleId');
+  await ensureStarterMembers(c.env.DB, circleId);
   const form = await c.req.formData().catch(() => null);
   if (!form) return c.json({ error: 'Expected multipart/form-data.' }, 400);
 
@@ -843,9 +1196,9 @@ app.post('/api/drops', guardMutation, async (c) => {
   const callSessionId = typeof callSessionRaw === 'string' ? callSessionRaw.trim() : '';
 
   const member = await c.env.DB.prepare(
-    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ?',
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ? AND circle_id = ?',
   )
-    .bind(aboutMemberId)
+    .bind(aboutMemberId, circleId)
     .first<MemberBase>();
   if (!member) {
     return c.json({ error: 'Member not found.' }, 404);
@@ -865,6 +1218,21 @@ app.post('/api/drops', guardMutation, async (c) => {
     });
     if (!sessionCheck.ok) {
       return c.json({ error: sessionCheck.error }, sessionCheck.status);
+    }
+  } else {
+    const cueCountRow = await c.env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM voice_drops WHERE about_member_id = ? AND group_id IS NULL',
+    )
+      .bind(aboutMemberId)
+      .first<{ cnt: number }>();
+
+    if ((cueCountRow?.cnt ?? 0) >= MAX_CUES_PER_MEMBER) {
+      return c.json(
+        {
+          error: `All ${MAX_CUES_PER_MEMBER} cue slots are full for this contact. Delete 1 old cue first to save a new note.`,
+        },
+        409,
+      );
     }
   }
 
@@ -909,16 +1277,157 @@ app.post('/api/drops', guardMutation, async (c) => {
   );
 });
 
+app.delete('/api/drops/:id', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const dropId = c.req.param('id').trim();
+  if (!dropId) return c.json({ error: 'Invalid drop ID.' }, 400);
+
+  const row = await c.env.DB.prepare(
+    `SELECT vd.id, vd.about_member_id, m.name, m.relation, m.preferred_language, m.last_called_at
+     FROM voice_drops vd
+     JOIN members m ON m.id = vd.about_member_id
+     WHERE vd.id = ? AND m.circle_id = ? AND vd.group_id IS NULL`,
+  )
+    .bind(dropId, circleId)
+    .first<{
+      id: string;
+      about_member_id: string;
+      name: string;
+      relation: string;
+      preferred_language: string;
+      last_called_at: number | null;
+    }>();
+
+  if (!row) return c.json({ error: 'Cue not found.' }, 404);
+
+  await c.env.DB.prepare('DELETE FROM voice_drops WHERE id = ?').bind(row.id).run();
+
+  scheduleMemberRefresh(c, {
+    id: row.about_member_id,
+    name: row.name,
+    relation: row.relation,
+    preferred_language: row.preferred_language,
+    last_called_at: row.last_called_at,
+  });
+
+  return c.json({ ok: true, deletedId: row.id, memberId: row.about_member_id });
+});
+
+app.post('/api/drops/:id/speak', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const dropId = c.req.param('id').trim();
+  if (!dropId) return c.json({ error: 'Invalid drop ID.' }, 400);
+
+  const row = await c.env.DB.prepare(
+    `SELECT vd.id, vd.clean_text, vd.english_canonical_text, vd.source_lang, m.preferred_language
+     FROM voice_drops vd
+     JOIN members m ON m.id = vd.about_member_id
+     WHERE vd.id = ? AND m.circle_id = ? AND vd.group_id IS NULL`,
+  )
+    .bind(dropId, circleId)
+    .first<{
+      id: string;
+      clean_text: string;
+      english_canonical_text: string;
+      source_lang: string;
+      preferred_language: string;
+    }>();
+
+  if (!row) return c.json({ error: 'Cue not found.' }, 404);
+
+  const text = (row.clean_text || row.english_canonical_text).trim().slice(0, 300);
+  if (!text) return c.json({ error: 'Cue has no spoken text.' }, 400);
+
+  const lang =
+    row.source_lang && row.source_lang !== 'auto'
+      ? normalizeLanguageCode(row.source_lang)
+      : normalizeLanguageCode(row.preferred_language);
+
+  const audioMp3 = await synthesizeWhisperMp3(c.env.SARVAM_API_KEY, text, lang);
+  return new Response(audioMp3, {
+    status: 200,
+    headers: {
+      'Content-Type': 'audio/mpeg',
+      'Content-Length': String(audioMp3.byteLength),
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
+app.post('/api/members/:id/cues/replace', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const memberId = c.req.param('id');
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateCueReplaceInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const member = await c.env.DB.prepare(
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ? AND circle_id = ?',
+  )
+    .bind(memberId, circleId)
+    .first<MemberBase>();
+  if (!member) return c.json({ error: 'Member not found.' }, 404);
+
+  const existingCue = await c.env.DB.prepare(
+    'SELECT id FROM voice_drops WHERE id = ? AND about_member_id = ? AND group_id IS NULL',
+  )
+    .bind(parsed.deleteDropId, memberId)
+    .first<{ id: string }>();
+  if (!existingCue) return c.json({ error: 'Cue to replace was not found.' }, 404);
+
+  const dropId = `drop-${crypto.randomUUID()}`;
+  const createdAt = Date.now();
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM voice_drops WHERE id = ? AND about_member_id = ?').bind(
+      parsed.deleteDropId,
+      memberId,
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO voice_drops
+       (id, author_id, about_member_id, raw_transcript, clean_text, source_lang, english_canonical_text, kind, group_id, created_at)
+       VALUES (?, 'me', ?, ?, ?, ?, ?, 'debrief', NULL, ?)`,
+    ).bind(
+      dropId,
+      memberId,
+      parsed.draft.rawTranscript,
+      parsed.draft.cleanText,
+      parsed.draft.sourceLang,
+      parsed.draft.englishCanonicalText,
+      createdAt,
+    ),
+  ]);
+
+  scheduleMemberRefresh(c, member);
+
+  return c.json(
+    {
+      ok: true,
+      drop: {
+        id: dropId,
+        authorId: 'me',
+        aboutMemberId: memberId,
+        ...parsed.draft,
+        kind: 'debrief',
+        createdAt,
+      },
+    },
+    201,
+  );
+});
+
 app.post('/api/calls/start', guardMutation, async (c) => {
-  await ensureStarterMembers(c.env.DB);
+  const circleId = c.get('circleId');
+  await ensureStarterMembers(c.env.DB, circleId);
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
 
   const parsed = validateCallStartInput(body);
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
 
-  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
-    .bind(parsed.memberId)
+  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ? AND circle_id = ?')
+    .bind(parsed.memberId, circleId)
     .first<{ id: string }>();
   if (!member) {
     return c.json({ error: 'Registered contact not found.' }, 404);
@@ -948,6 +1457,7 @@ app.post('/api/calls/start', guardMutation, async (c) => {
 });
 
 app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const sessionId = c.req.param('sessionId').trim();
   if (!sessionId) return c.json({ error: 'Invalid session ID.' }, 400);
 
@@ -955,9 +1465,9 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     `SELECT cs.id, cs.member_id, cs.status, cs.started_at, m.name, m.relation, m.preferred_language
      FROM call_sessions cs
      JOIN members m ON m.id = cs.member_id
-     WHERE cs.id = ?`,
+     WHERE cs.id = ? AND m.circle_id = ?`,
   )
-    .bind(sessionId)
+    .bind(sessionId, circleId)
     .first<{
       id: string;
       member_id: string;
@@ -1001,7 +1511,8 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     }
   }
 
-  let savedDrop: {
+  const now = Date.now();
+  let draftDrop: {
     id: string;
     authorId: string;
     aboutMemberId: string;
@@ -1014,7 +1525,6 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     usedFallback?: boolean;
   } | null = null;
 
-  const now = Date.now();
   if (audioFile) {
     const dropData = await transcribeAndTranslateClip(
       c.env.SARVAM_API_KEY,
@@ -1025,17 +1535,8 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     if (!dropData) {
       return c.json({ error: 'No speech detected in debrief audio.' }, 422);
     }
-    const id = `drop-${crypto.randomUUID()}`;
-    await insertVoiceDrop(c.env.DB, {
-      id,
-      authorId: 'me',
-      aboutMemberId: session.member_id,
-      ...dropData,
-      kind: 'debrief',
-      createdAt: now,
-    });
-    savedDrop = {
-      id,
+    draftDrop = {
+      id: `drop-${crypto.randomUUID()}`,
       authorId: 'me',
       aboutMemberId: session.member_id,
       ...dropData,
@@ -1053,20 +1554,8 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
       englishCanonicalText !== notes
         ? normalizeLanguageCode(session.preferred_language)
         : 'en-IN';
-    const id = `drop-${crypto.randomUUID()}`;
-    await insertVoiceDrop(c.env.DB, {
-      id,
-      authorId: 'me',
-      aboutMemberId: session.member_id,
-      rawTranscript: notes,
-      cleanText: notes,
-      sourceLang: detectedLang,
-      englishCanonicalText,
-      kind: 'debrief',
-      createdAt: now,
-    });
-    savedDrop = {
-      id,
+    draftDrop = {
+      id: `drop-${crypto.randomUUID()}`,
       authorId: 'me',
       aboutMemberId: session.member_id,
       rawTranscript: notes,
@@ -1076,6 +1565,55 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
       kind: 'debrief',
       createdAt: now,
     };
+  }
+
+  const { results: priorCues } = await c.env.DB.prepare(
+    `SELECT id, raw_transcript, english_canonical_text
+     FROM voice_drops
+     WHERE about_member_id = ? AND group_id IS NULL AND created_at < ?
+     ORDER BY created_at DESC
+     LIMIT 5`,
+  )
+    .bind(session.member_id, session.started_at)
+    .all<{ id: string; raw_transcript: string; english_canonical_text: string }>();
+
+  const { results: capturedDrops } = await c.env.DB.prepare(
+    `SELECT english_canonical_text, clean_text
+     FROM voice_drops
+     WHERE about_member_id = ? AND group_id IS NULL AND kind = 'call_capture' AND created_at >= ?`,
+  )
+    .bind(session.member_id, session.started_at)
+    .all<{ english_canonical_text: string; clean_text: string }>();
+
+  const spokenParts = [
+    ...capturedDrops.map((d) => d.english_canonical_text || d.clean_text),
+    ...(draftDrop ? [draftDrop.englishCanonicalText || draftDrop.cleanText] : []),
+  ]
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let clearedCueIds: string[] = [];
+  if (priorCues.length > 0 && spokenParts.length > 0) {
+    clearedCueIds = await matchCoveredCues(
+      c.env.SARVAM_API_KEY,
+      priorCues.map((p) => ({
+        id: p.id,
+        rawTranscript: p.raw_transcript,
+        englishCanonicalText: p.english_canonical_text,
+      })),
+      spokenParts.join('\n'),
+    );
+
+    if (clearedCueIds.length > 0) {
+      await c.env.DB.batch(
+        clearedCueIds.map((id) =>
+          c.env.DB.prepare('DELETE FROM voice_drops WHERE id = ? AND about_member_id = ?').bind(
+            id,
+            session.member_id,
+          ),
+        ),
+      );
+    }
   }
 
   await c.env.DB.batch([
@@ -1088,17 +1626,25 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     ),
   ]);
 
-  const hasCapturedDrops = savedDrop
-    ? true
-    : Boolean(
-        await c.env.DB.prepare(
-          `SELECT id FROM voice_drops WHERE about_member_id = ? AND kind = 'call_capture' AND created_at >= ? LIMIT 1`,
-        )
-          .bind(session.member_id, session.started_at)
-          .first<{ id: string }>(),
-      );
+  let savedDrop: typeof draftDrop = null;
+  let cueLimitBlocked = false;
 
-  if (hasCapturedDrops) {
+  if (draftDrop) {
+    const remainingRow = await c.env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM voice_drops WHERE about_member_id = ? AND group_id IS NULL',
+    )
+      .bind(session.member_id)
+      .first<{ cnt: number }>();
+
+    if ((remainingRow?.cnt ?? 0) < MAX_CUES_PER_MEMBER) {
+      await insertVoiceDrop(c.env.DB, draftDrop);
+      savedDrop = draftDrop;
+    } else {
+      cueLimitBlocked = true;
+    }
+  }
+
+  if (savedDrop || capturedDrops.length > 0 || clearedCueIds.length > 0) {
     scheduleMemberRefresh(c, {
       id: session.member_id,
       name: session.name,
@@ -1112,16 +1658,30 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     ok: true,
     memberId: session.member_id,
     lastCalledAt: now,
+    clearedCueIds,
+    clearedCount: clearedCueIds.length,
+    cueLimitBlocked,
     ...(savedDrop ? { drop: savedDrop } : {}),
+    ...(cueLimitBlocked && draftDrop
+      ? {
+          pendingDropDraft: {
+            rawTranscript: draftDrop.rawTranscript,
+            cleanText: draftDrop.cleanText,
+            sourceLang: draftDrop.sourceLang,
+            englishCanonicalText: draftDrop.englishCanonicalText,
+          },
+        }
+      : {}),
   });
 });
 
 app.post('/api/members/:id/whisper/refresh', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const memberId = c.req.param('id');
   const member = await c.env.DB.prepare(
-    'SELECT id, name, relation, preferred_language FROM members WHERE id = ?',
+    'SELECT id, name, relation, preferred_language FROM members WHERE id = ? AND circle_id = ?',
   )
-    .bind(memberId)
+    .bind(memberId, circleId)
     .first<{ id: string; name: string; relation: string; preferred_language: string }>();
 
   if (!member) return c.json({ error: 'Member not found.' }, 404);
@@ -1147,9 +1707,15 @@ app.post('/api/members/:id/whisper/refresh', guardMutation, async (c) => {
 });
 
 app.get('/api/members/:id/whisper/audio', guardRead, async (c) => {
+  const circleId = c.get('circleId');
   const memberId = c.req.param('id');
-  const row = await c.env.DB.prepare('SELECT audio_mp3 FROM whispers WHERE member_id = ?')
-    .bind(memberId)
+  const row = await c.env.DB.prepare(
+    `SELECT w.audio_mp3
+     FROM whispers w
+     JOIN members m ON m.id = w.member_id
+     WHERE w.member_id = ? AND m.circle_id = ?`,
+  )
+    .bind(memberId, circleId)
     .first<{ audio_mp3: unknown }>();
 
   const bytes = row ? toUint8Array(row.audio_mp3) : null;
@@ -1161,6 +1727,7 @@ app.get('/api/members/:id/whisper/audio', guardRead, async (c) => {
 });
 
 app.post('/api/sparks', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
 
@@ -1168,9 +1735,9 @@ app.post('/api/sparks', guardMutation, async (c) => {
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
 
   const member = await c.env.DB.prepare(
-    'SELECT id, name, relation, preferred_language FROM members WHERE id = ?',
+    'SELECT id, name, relation, preferred_language FROM members WHERE id = ? AND circle_id = ?',
   )
-    .bind(parsed.data.memberId)
+    .bind(parsed.data.memberId, circleId)
     .first<{ id: string; name: string; relation: string; preferred_language: string }>();
 
   if (!member) return c.json({ error: 'Member not found.' }, 404);
@@ -1180,7 +1747,7 @@ app.post('/api/sparks', guardMutation, async (c) => {
     const { results: drops } = await c.env.DB.prepare(
       `SELECT clean_text, english_canonical_text
        FROM voice_drops
-       WHERE about_member_id = ?
+       WHERE about_member_id = ? AND group_id IS NULL
        ORDER BY created_at DESC
        LIMIT 5`,
     )
@@ -1363,11 +1930,12 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
 });
 
 app.post('/api/members/:id/radar/refresh', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const memberId = c.req.param('id');
   const member = await c.env.DB.prepare(
-    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ?',
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ? AND circle_id = ?',
   )
-    .bind(memberId)
+    .bind(memberId, circleId)
     .first<MemberBase>();
 
   if (!member) return c.json({ error: 'Member not found.' }, 404);
@@ -1381,6 +1949,7 @@ app.post('/api/members/:id/radar/refresh', guardMutation, async (c) => {
 });
 
 app.post('/api/members/:id/promises/resolve', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const memberId = c.req.param('id');
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
@@ -1389,9 +1958,9 @@ app.post('/api/members/:id/promises/resolve', guardMutation, async (c) => {
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
 
   const member = await c.env.DB.prepare(
-    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ?',
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ? AND circle_id = ?',
   )
-    .bind(memberId)
+    .bind(memberId, circleId)
     .first<MemberBase>();
   if (!member) return c.json({ error: 'Member not found.' }, 404);
 
@@ -1436,7 +2005,7 @@ app.post('/api/members/:id/promises/resolve', guardMutation, async (c) => {
 
   const { results: drops } = await c.env.DB.prepare(
     `SELECT clean_text, english_canonical_text
-     FROM voice_drops WHERE about_member_id = ? ORDER BY created_at DESC LIMIT 6`,
+     FROM voice_drops WHERE about_member_id = ? AND group_id IS NULL ORDER BY created_at DESC LIMIT 6`,
   )
     .bind(memberId)
     .all<{ clean_text: string; english_canonical_text: string }>();
@@ -1481,71 +2050,307 @@ app.post('/api/members/:id/promises/resolve', guardMutation, async (c) => {
   });
 });
 
-app.get('/api/adda/latest', guardRead, async (c) => {
-  const row = await c.env.DB.prepare(
-    'SELECT id, target_lang, title, segments_json, created_at FROM adda_episodes ORDER BY created_at DESC LIMIT 1',
-  ).first<{
-    id: string;
-    target_lang: string;
-    title: string;
-    segments_json: string;
-    created_at: number;
-  }>();
+app.get('/api/groups', guardRead, async (c) => {
+  const circleId = c.get('circleId');
+  const groups = await ensureCircleGroups(c.env.DB, circleId);
 
-  if (!row) return c.json({ episode: null });
-
-  const drafts = parseJsonSafely<AddaSegmentDraft[]>(row.segments_json) ?? [];
-  const { results: prepared } = await c.env.DB.prepare(
-    `SELECT idx, text_native, CASE WHEN audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_audio
-     FROM adda_segments WHERE episode_id = ? ORDER BY idx ASC`,
-  )
-    .bind(row.id)
-    .all<{ idx: number; text_native: string; has_audio: number }>();
-
-  const preparedMap = new Map(prepared.map((p) => [p.idx, p]));
-  const segments = drafts.map((seg, idx) => {
-    const prep = preparedMap.get(idx);
-    return {
-      idx,
-      speakerLabel: seg.speakerLabel,
-      memberName: seg.memberName,
-      textEnglish: seg.textEnglish,
-      textNative: prep?.text_native ?? null,
-      hasAudio: Boolean(prep?.has_audio),
-    };
-  });
+  const memberQueries = await Promise.all(
+    groups.map((g) =>
+      c.env.DB.prepare(
+        'SELECT id, group_id, display_name, preferred_language, joined_at FROM group_members WHERE group_id = ? ORDER BY joined_at ASC',
+      )
+        .bind(g.id)
+        .all<GroupMemberRow>(),
+    ),
+  );
 
   return c.json({
-    episode: {
-      id: row.id,
-      targetLang: row.target_lang,
-      title: row.title,
-      createdAt: row.created_at,
-      segments,
-    },
+    groups: groups.map((g, idx) => {
+      const list = memberQueries[idx]?.results ?? [];
+      return {
+        id: g.id,
+        groupType: g.group_type,
+        name: g.name,
+        joinToken: g.join_token,
+        joinPath: `/join/${g.join_token}`,
+        memberCount: list.length,
+        maxMembers: MAX_GROUP_MEMBERS,
+        members: list.map((m) => ({
+          id: m.id,
+          displayName: m.display_name,
+          preferredLanguage: m.preferred_language,
+          joinedAt: m.joined_at,
+        })),
+      };
+    }),
   });
 });
 
+app.get('/api/join/:token', rateLimitByIp(sparkReadBuckets, 60), async (c) => {
+  const token = c.req.param('token');
+  if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const group = await c.env.DB.prepare(
+    `SELECT g.id, g.circle_id, g.group_type, g.name, c.owner_name
+     FROM spark_groups g
+     LEFT JOIN circles c ON c.id = g.circle_id
+     WHERE g.join_token = ?`,
+  )
+    .bind(token)
+    .first<{
+      id: string;
+      circle_id: string;
+      group_type: string;
+      name: string;
+      owner_name: string | null;
+    }>();
+
+  if (!group) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const { results: members } = await c.env.DB.prepare(
+    'SELECT id, group_id, display_name, preferred_language, joined_at FROM group_members WHERE group_id = ? ORDER BY joined_at ASC',
+  )
+    .bind(group.id)
+    .all<GroupMemberRow>();
+
+  const latestEpisode =
+    (await loadAddaEpisode(c.env.DB, group.circle_id, group.id)) ??
+    (await loadAddaEpisode(c.env.DB, group.circle_id, null));
+
+  return c.json({
+    groupId: group.id,
+    groupName: group.name,
+    groupType: group.group_type,
+    ownerName: group.owner_name ?? 'Demo Circle',
+    memberCount: members.length,
+    maxMembers: MAX_GROUP_MEMBERS,
+    members: members.map((m) => ({
+      id: m.id,
+      displayName: m.display_name,
+      preferredLanguage: m.preferred_language,
+      joinedAt: m.joined_at,
+    })),
+    latestEpisode,
+  });
+});
+
+app.post('/api/join/:token', rateLimitByIp(sparkReplyBuckets, 10), async (c) => {
+  const token = c.req.param('token');
+  if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const group = await c.env.DB.prepare('SELECT id FROM spark_groups WHERE join_token = ?')
+    .bind(token)
+    .first<{ id: string }>();
+  if (!group) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateGroupJoinInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const countRow = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM group_members WHERE group_id = ?',
+  )
+    .bind(group.id)
+    .first<{ cnt: number }>();
+
+  if ((countRow?.cnt ?? 0) >= MAX_GROUP_MEMBERS) {
+    return c.json({ error: `Group is full (${MAX_GROUP_MEMBERS}/${MAX_GROUP_MEMBERS}).` }, 409);
+  }
+
+  const id = `gm-${crypto.randomUUID().slice(0, 8)}`;
+  const joinedAt = Date.now();
+  await c.env.DB.prepare(
+    'INSERT INTO group_members (id, group_id, display_name, preferred_language, joined_at) VALUES (?, ?, ?, ?, ?)',
+  )
+    .bind(id, group.id, parsed.displayName, parsed.preferredLanguage, joinedAt)
+    .run();
+
+  return c.json(
+    {
+      ok: true,
+      member: {
+        id,
+        displayName: parsed.displayName,
+        preferredLanguage: parsed.preferredLanguage,
+        joinedAt,
+      },
+    },
+    201,
+  );
+});
+
+app.post('/api/join/:token/story', rateLimitByIp(sparkReplyBuckets, 5), async (c) => {
+  const token = c.req.param('token');
+  if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const group = await c.env.DB.prepare('SELECT id FROM spark_groups WHERE join_token = ?')
+    .bind(token)
+    .first<{ id: string }>();
+  if (!group) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const form = await c.req.formData().catch(() => null);
+  if (!form) return c.json({ error: 'Expected multipart/form-data.' }, 400);
+
+  const audioCheck = validateAudioUpload(form.get('audio'));
+  if (!audioCheck.ok) return c.json({ error: audioCheck.error }, 400);
+
+  const memberIdRaw = form.get('memberId');
+  const memberId = typeof memberIdRaw === 'string' ? memberIdRaw.trim() : '';
+  if (!memberId) return c.json({ error: 'Join the group before sending a voice story.' }, 400);
+
+  const guest = await c.env.DB.prepare(
+    'SELECT id, preferred_language FROM group_members WHERE id = ? AND group_id = ?',
+  )
+    .bind(memberId, group.id)
+    .first<{ id: string; preferred_language: string }>();
+  if (!guest) return c.json({ error: 'Guest member not found in this group.' }, 403);
+
+  const dropData = await transcribeAndTranslateClip(
+    c.env.SARVAM_API_KEY,
+    audioCheck.file,
+    audioCheck.filename,
+    guest.preferred_language,
+  );
+  if (!dropData) {
+    return c.json({ error: 'No speech detected in clip. Please try again.' }, 422);
+  }
+
+  const dropId = `drop-${crypto.randomUUID()}`;
+  const createdAt = Date.now();
+  await insertVoiceDrop(c.env.DB, {
+    id: dropId,
+    authorId: guest.id,
+    aboutMemberId: group.id,
+    ...dropData,
+    kind: 'group_story',
+    groupId: group.id,
+    createdAt,
+  });
+
+  return c.json(
+    {
+      ok: true,
+      drop: {
+        id: dropId,
+        rawTranscript: dropData.rawTranscript,
+        cleanText: dropData.cleanText,
+        sourceLang: dropData.sourceLang,
+        englishCanonicalText: dropData.englishCanonicalText,
+        createdAt,
+      },
+    },
+    201,
+  );
+});
+
+app.post('/api/join/:token/adda/:episodeId/:idx/prepare', rateLimitByIp(sparkReadBuckets, 30), async (c) => {
+  const token = c.req.param('token');
+  const episodeId = c.req.param('episodeId').trim();
+  const rawIdx = c.req.param('idx').trim();
+  if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const group = await c.env.DB.prepare('SELECT id, circle_id FROM spark_groups WHERE join_token = ?')
+    .bind(token)
+    .first<{ id: string; circle_id: string }>();
+  if (!group) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const episode = await c.env.DB.prepare(
+    'SELECT id, target_lang, segments_json FROM adda_episodes WHERE id = ? AND circle_id = ? AND (group_id = ? OR group_id IS NULL)',
+  )
+    .bind(episodeId, group.circle_id, group.id)
+    .first<{ id: string; target_lang: string; segments_json: string }>();
+  if (!episode) return c.json({ error: 'Adda episode not found.' }, 404);
+
+  const res = await prepareAddaSegmentForEpisode(c.env.DB, c.env.SARVAM_API_KEY, episode, rawIdx);
+  if (!res.ok) return c.json({ error: res.error }, res.status);
+  return c.json(res);
+});
+
+app.get('/api/join/:token/adda/audio/:episodeId/:idx', rateLimitByIp(sparkReadBuckets, 60), async (c) => {
+  const token = c.req.param('token');
+  const episodeId = c.req.param('episodeId').trim();
+  const rawIdx = c.req.param('idx').trim();
+  if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
+  if (!/^\d+$/.test(rawIdx)) return c.json({ error: 'Invalid segment index.' }, 400);
+
+  const group = await c.env.DB.prepare('SELECT id, circle_id FROM spark_groups WHERE join_token = ?')
+    .bind(token)
+    .first<{ id: string; circle_id: string }>();
+  if (!group) return c.json({ error: 'Invite link not found.' }, 404);
+
+  const row = await c.env.DB.prepare(
+    `SELECT seg.audio_mp3
+     FROM adda_segments seg
+     JOIN adda_episodes ep ON ep.id = seg.episode_id
+     WHERE seg.episode_id = ? AND seg.idx = ? AND ep.circle_id = ? AND (ep.group_id = ? OR ep.group_id IS NULL)`,
+  )
+    .bind(episodeId, Number(rawIdx), group.circle_id, group.id)
+    .first<{ audio_mp3: unknown }>();
+
+  const bytes = row ? toUint8Array(row.audio_mp3) : null;
+  if (!bytes || bytes.byteLength === 0) {
+    return c.json({ error: 'Segment audio not prepared yet.' }, 404);
+  }
+  return serveMp3WithRange(bytes, c.req.header('Range'));
+});
+
+app.get('/api/adda/latest', guardRead, async (c) => {
+  const circleId = c.get('circleId');
+  const groupId = (c.req.query('groupId') ?? '').trim() || null;
+  const episode = await loadAddaEpisode(c.env.DB, circleId, groupId);
+  return c.json({ episode });
+});
+
 app.post('/api/adda/generate', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown> | null;
   const parsed = validateAddaGenerateInput(body);
   if (!parsed.ok) return c.json({ error: parsed.error }, 400);
 
-  const { results: notes } = await c.env.DB.prepare(
-    `SELECT vd.english_canonical_text, vd.kind, m.name AS member_name, m.relation
-     FROM voice_drops vd
-     JOIN members m ON m.id = vd.about_member_id
-     ORDER BY vd.created_at DESC
-     LIMIT 12`,
-  ).all<{
-    english_canonical_text: string;
-    kind: string;
-    member_name: string;
-    relation: string;
-  }>();
+  const rawGroupId = typeof body?.groupId === 'string' ? body.groupId.trim() : '';
+  let targetGroupId: string | null = null;
+  if (rawGroupId) {
+    const group = await c.env.DB.prepare(
+      'SELECT id FROM spark_groups WHERE id = ? AND circle_id = ?',
+    )
+      .bind(rawGroupId, circleId)
+      .first<{ id: string }>();
+    if (!group) return c.json({ error: 'Group not found.' }, 404);
+    targetGroupId = group.id;
+  }
 
+  const notesResult = targetGroupId
+    ? await c.env.DB.prepare(
+        `SELECT vd.english_canonical_text, vd.kind, COALESCE(gm.display_name, 'Guest') AS member_name, sg.name AS relation
+         FROM voice_drops vd
+         JOIN spark_groups sg ON sg.id = vd.group_id
+         LEFT JOIN group_members gm ON gm.id = vd.author_id
+         WHERE vd.group_id = ? AND sg.circle_id = ?
+         ORDER BY vd.created_at DESC
+         LIMIT 12`,
+      )
+        .bind(targetGroupId, circleId)
+        .all<{ english_canonical_text: string; kind: string; member_name: string; relation: string }>()
+    : await c.env.DB.prepare(
+        `SELECT vd.english_canonical_text, vd.kind,
+                COALESCE(m.name, gm.display_name, 'Family') AS member_name,
+                COALESCE(m.relation, sg.name, 'Group') AS relation
+         FROM voice_drops vd
+         LEFT JOIN members m ON m.id = vd.about_member_id
+         LEFT JOIN spark_groups sg ON sg.id = vd.group_id
+         LEFT JOIN group_members gm ON gm.id = vd.author_id
+         WHERE m.circle_id = ? OR sg.circle_id = ?
+         ORDER BY vd.created_at DESC
+         LIMIT 12`,
+      )
+        .bind(circleId, circleId)
+        .all<{ english_canonical_text: string; kind: string; member_name: string; relation: string }>();
+
+  const notes = notesResult.results;
   if (notes.length === 0) {
-    return c.json({ error: 'Record a voice drop or load Demo Family first.' }, 400);
+    return c.json({ error: 'Record a voice drop or group story first.' }, 400);
   }
 
   const script = await generateAddaEpisodeScript(
@@ -1561,9 +2366,17 @@ app.post('/api/adda/generate', guardMutation, async (c) => {
   const id = `adda-${crypto.randomUUID()}`;
   const createdAt = Date.now();
   await c.env.DB.prepare(
-    'INSERT INTO adda_episodes (id, target_lang, title, segments_json, created_at) VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO adda_episodes (id, circle_id, group_id, target_lang, title, segments_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   )
-    .bind(id, parsed.targetLang, script.title, JSON.stringify(script.segments), createdAt)
+    .bind(
+      id,
+      circleId,
+      targetGroupId,
+      parsed.targetLang,
+      script.title,
+      JSON.stringify(script.segments),
+      createdAt,
+    )
     .run();
 
   return c.json(
@@ -1571,6 +2384,7 @@ app.post('/api/adda/generate', guardMutation, async (c) => {
       ok: true,
       episode: {
         id,
+        groupId: targetGroupId,
         targetLang: parsed.targetLang,
         title: script.title,
         createdAt,
@@ -1587,66 +2401,37 @@ app.post('/api/adda/generate', guardMutation, async (c) => {
 });
 
 app.post('/api/adda/:episodeId/segment/:idx/prepare', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
   const episodeId = c.req.param('episodeId').trim();
   const rawIdx = c.req.param('idx').trim();
 
   const episode = await c.env.DB.prepare(
-    'SELECT id, target_lang, segments_json FROM adda_episodes WHERE id = ?',
+    'SELECT id, target_lang, segments_json FROM adda_episodes WHERE id = ? AND circle_id = ?',
   )
-    .bind(episodeId)
+    .bind(episodeId, circleId)
     .first<{ id: string; target_lang: string; segments_json: string }>();
 
   if (!episode) return c.json({ error: 'Adda episode not found.' }, 404);
 
-  const segments = parseJsonSafely<AddaSegmentDraft[]>(episode.segments_json) ?? [];
-  const idx = parseSegmentIndex(rawIdx, segments.length);
-  if (idx === null) return c.json({ error: 'Invalid segment index.' }, 400);
-
-  const existing = await c.env.DB.prepare(
-    `SELECT text_native, CASE WHEN audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_audio
-     FROM adda_segments WHERE episode_id = ? AND idx = ?`,
-  )
-    .bind(episodeId, idx)
-    .first<{ text_native: string; has_audio: number }>();
-
-  if (existing && existing.has_audio) {
-    return c.json({ ok: true, idx, textNative: existing.text_native, cached: true });
-  }
-
-  const seg = segments[idx];
-  const targetLang = normalizeLanguageCode(episode.target_lang);
-  const textNative =
-    targetLang === 'en-IN'
-      ? seg.textEnglish
-      : await translateText(c.env.SARVAM_API_KEY, seg.textEnglish, targetLang);
-
-  const audioMp3 = await synthesizeWhisperMp3(c.env.SARVAM_API_KEY, textNative, targetLang);
-  const updatedAt = Date.now();
-
-  await c.env.DB.prepare(
-    `INSERT INTO adda_segments (episode_id, idx, text_native, audio_mp3, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(episode_id, idx) DO UPDATE SET
-       text_native = excluded.text_native,
-       audio_mp3 = excluded.audio_mp3,
-       updated_at = excluded.updated_at`,
-  )
-    .bind(episodeId, idx, textNative, audioMp3, updatedAt)
-    .run();
-
-  return c.json({ ok: true, idx, textNative, cached: false });
+  const res = await prepareAddaSegmentForEpisode(c.env.DB, c.env.SARVAM_API_KEY, episode, rawIdx);
+  if (!res.ok) return c.json({ error: res.error }, res.status);
+  return c.json(res);
 });
 
 app.get('/api/adda/:episodeId/segment/:idx/audio', guardRead, async (c) => {
+  const circleId = c.get('circleId');
   const episodeId = c.req.param('episodeId').trim();
   const rawIdx = c.req.param('idx').trim();
   if (!/^\d+$/.test(rawIdx)) return c.json({ error: 'Invalid segment index.' }, 400);
   const idx = Number(rawIdx);
 
   const row = await c.env.DB.prepare(
-    'SELECT audio_mp3 FROM adda_segments WHERE episode_id = ? AND idx = ?',
+    `SELECT seg.audio_mp3
+     FROM adda_segments seg
+     JOIN adda_episodes ep ON ep.id = seg.episode_id
+     WHERE seg.episode_id = ? AND seg.idx = ? AND ep.circle_id = ?`,
   )
-    .bind(episodeId, idx)
+    .bind(episodeId, idx, circleId)
     .first<{ audio_mp3: unknown }>();
 
   const bytes = row ? toUint8Array(row.audio_mp3) : null;
