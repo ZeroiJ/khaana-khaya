@@ -46,6 +46,8 @@ export interface StoredCallBuffer {
   startedAt: number;
   entries: CallLogEntry[];
   pendingChunks: PendingAudioChunk[];
+  /** Set once the user dials, so a page reload during the call still asks for the debrief. */
+  called?: boolean;
 }
 
 function callStorageKey(memberId: string): string {
@@ -65,6 +67,7 @@ export function readCallBuffer(memberId: string): StoredCallBuffer | null {
       pendingChunks: Array.isArray(parsed.pendingChunks)
         ? parsed.pendingChunks.slice(-MAX_PENDING_CHUNKS)
         : [],
+      called: parsed.called === true,
     };
   } catch {
     return null;
@@ -78,6 +81,7 @@ function writeCallBuffer(memberId: string, buffer: StoredCallBuffer): void {
       startedAt: buffer.startedAt,
       entries: buffer.entries.slice(-MAX_ENTRIES),
       pendingChunks: buffer.pendingChunks.slice(-MAX_PENDING_CHUNKS),
+      called: buffer.called,
     };
     localStorage.setItem(callStorageKey(memberId), JSON.stringify(capped));
   } catch {
@@ -90,6 +94,7 @@ function writeCallBuffer(memberId: string, buffer: StoredCallBuffer): void {
           startedAt: buffer.startedAt,
           entries: buffer.entries.slice(-MAX_ENTRIES),
           pendingChunks: [],
+          called: buffer.called,
         }),
       );
     } catch {
@@ -131,9 +136,10 @@ interface CallSessionBarProps {
   auth: AuthCredentials;
   cueDrops: SavedDrop[];
   hideDialButton?: boolean;
-  initialShowDebrief?: boolean;
+  dialed?: boolean;
   onSkipWhisper: () => void;
   onCallEnded: (result: EndCallResult) => void;
+  onCancel: () => void;
   onCaptureSaved: (drop: SavedDrop) => void;
   onAuthError: (err: unknown) => void;
 }
@@ -146,9 +152,10 @@ export function CallSessionBar({
   auth,
   cueDrops,
   hideDialButton = false,
-  initialShowDebrief = false,
+  dialed = false,
   onSkipWhisper,
   onCallEnded,
+  onCancel,
   onCaptureSaved,
   onAuthError,
 }: CallSessionBarProps) {
@@ -170,7 +177,10 @@ export function CallSessionBar({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
 
-  const [showDebrief, setShowDebrief] = useState(initialShowDebrief || !member.hasWhisper);
+  const [called, setCalled] = useState(() => {
+    const stored = readCallBuffer(member.id);
+    return dialed || (stored?.sessionId === session.id && stored.called === true);
+  });
   const [debriefNotes, setDebriefNotes] = useState('');
   const [isEnding, setIsEnding] = useState(false);
 
@@ -185,7 +195,7 @@ export function CallSessionBar({
   const wantContinueRef = useRef(false);
   const manualStopRef = useRef(false);
   const listeningRef = useRef(false);
-  const dialedRef = useRef(initialShowDebrief);
+  const calledRef = useRef(called);
   const consecutive422Ref = useRef(0);
   const stopWaiterRef = useRef<(() => void) | null>(null);
 
@@ -193,13 +203,6 @@ export function CallSessionBar({
   entriesRef.current = entries;
   const pendingRef = useRef(pendingChunks);
   pendingRef.current = pendingChunks;
-
-  useEffect(() => {
-    if (initialShowDebrief) {
-      dialedRef.current = true;
-      setShowDebrief(true);
-    }
-  }, [initialShowDebrief]);
 
   const persistBuffer = useCallback(
     (nextEntries: CallLogEntry[], nextPending: PendingAudioChunk[]) => {
@@ -212,10 +215,28 @@ export function CallSessionBar({
         startedAt: session.startedAt,
         entries: nextEntries,
         pendingChunks: nextPending,
+        called: calledRef.current,
       });
     },
     [member.id, session.id, session.startedAt],
   );
+
+  const markCalled = useCallback(() => {
+    calledRef.current = true;
+    persistBuffer(entriesRef.current, pendingRef.current);
+    // Deferred so the tapped tel: link stays on the page until the dialer opens.
+    window.setTimeout(() => setCalled(true), 0);
+  }, [persistBuffer]);
+
+  useEffect(() => {
+    if (dialed) markCalled();
+  }, [dialed, markCalled]);
+
+  // Leaves "last called" untouched because the call never happened.
+  function handleCancel() {
+    clearCallBuffer(member.id);
+    onCancel();
+  }
 
   // Ensure session is persisted immediately on open without starting mic.
   useEffect(() => {
@@ -262,13 +283,12 @@ export function CallSessionBar({
       }
     }
     releaseStream();
-    setShowDebrief(true);
     setMicNotice(notice);
   }, []);
 
   const handleMicStolen = useCallback(() => {
     if (!listeningRef.current || manualStopRef.current) return;
-    stopListeningWithNotice('Phone dialer took the mic — use Quick Debrief when your call ends.');
+    stopListeningWithNotice('Your phone took the mic for the call. Tell me about it when you hang up.');
   }, [stopListeningWithNotice]);
 
   useEffect(() => {
@@ -289,9 +309,6 @@ export function CallSessionBar({
   useEffect(() => {
     function onVisibilityChange() {
       if (document.visibilityState !== 'visible') return;
-      if (dialedRef.current) {
-        setShowDebrief(true);
-      }
       if (
         listeningRef.current &&
         streamRef.current?.getTracks().some((t) => t.readyState === 'ended')
@@ -531,6 +548,7 @@ export function CallSessionBar({
       listeningRef.current = true;
       setActiveStream(stream);
       setIsListening(true);
+      markCalled();
 
       stream.getTracks().forEach((track) => {
         track.onended = () => {
@@ -741,75 +759,69 @@ export function CallSessionBar({
 
   return (
     <div className="space-y-3 rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] p-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold text-[#2E6F40]">
-          Active call session · {member.name}
-        </span>
-        <button
-          type="button"
-          onClick={() => setShowDebrief((v) => !v)}
-          className="text-xs font-medium text-[#4A3F32] underline"
-        >
-          {showDebrief ? 'Hide Debrief' : 'Quick Debrief'}
-        </button>
-      </div>
-
-      <div className="flex flex-col gap-2 sm:flex-row">
-        {!hideDialButton && (
-          <a
-            href={`tel:${member.phoneNumber}`}
-            onClick={() => {
-              dialedRef.current = true;
-              setShowDebrief(true);
-            }}
-            className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-3 text-center text-sm font-semibold text-white"
-          >
-            📞 Dial {member.name}
-          </a>
-        )}
-        <button
-          type="button"
-          disabled={isEnding}
-          onClick={toggleLiveListen}
-          className={`flex-1 rounded-xl border px-3 py-3 text-xs font-semibold transition ${
-            isListening
-              ? 'border-[#C83E2B] bg-[#C83E2B] text-white'
-              : 'border-[#2E6F40]/40 bg-white text-[#1F1A14]'
-          }`}
-        >
-          {isListening
-            ? `Pause Listen (${segLeftSec}s chunk)`
-            : '🎙️ Live Call Listen (Speakerphone)'}
-        </button>
-      </div>
-
-      {showDebrief && (
-        <div className="space-y-2.5 rounded-lg border border-[#E8DEC8] bg-white p-3">
-          <p className="text-xs font-semibold text-[#1F1A14]">
-            How was the call? (Quick Debrief — saved as text only)
-          </p>
-          <input
-            value={debriefNotes}
-            onChange={(e) => setDebriefNotes(e.target.value)}
-            placeholder={`Quick note about ${member.name}'s call...`}
-            maxLength={1000}
-            className="w-full rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
-          />
+      {called ? (
+        <div className="space-y-2.5">
+          <p className="text-base font-semibold text-[#1F1A14]">How was the call?</p>
           <VoiceRecorder
             disabled={isEnding}
             isSaving={isEnding}
-            buttonLabel="Record 25s Quick Debrief"
-            saveLabel="Save Debrief & End Call"
+            buttonLabel="🎙️ Tell me about it (25s)"
+            saveLabel="Save & Finish"
             onSave={(clip) => finalizeCall(clip)}
           />
+          <input
+            aria-label={`Note about your call with ${member.name}`}
+            value={debriefNotes}
+            onChange={(e) => setDebriefNotes(e.target.value)}
+            placeholder="Or type a quick note"
+            maxLength={1000}
+            className="w-full rounded-lg border border-[#E8DEC8] bg-white px-3 py-2.5 text-sm outline-none focus:border-[#B85D19]"
+          />
         </div>
+      ) : (
+        <>
+          {!member.hasWhisper && (
+            <p className="text-sm text-[#4A3F32]">
+              {cueDrops.length === 0
+                ? 'No notes yet. Record one in Contacts to hear a whisper before you call.'
+                : 'The whisper isn’t ready yet, but you can still call.'}
+            </p>
+          )}
+          {!hideDialButton && (
+            <a
+              href={`tel:${member.phoneNumber}`}
+              onClick={markCalled}
+              className="block rounded-xl bg-[#2E6F40] px-4 py-3.5 text-center text-base font-semibold text-white"
+            >
+              📞 Dial {member.name}
+            </a>
+          )}
+        </>
+      )}
+
+      <button
+        type="button"
+        disabled={isEnding}
+        onClick={toggleLiveListen}
+        className={`w-full rounded-xl border px-3 py-2.5 text-sm font-semibold transition ${
+          isListening
+            ? 'border-[#C83E2B] bg-[#C83E2B] text-white'
+            : 'border-[#2E6F40]/40 bg-white text-[#1F1A14]'
+        }`}
+      >
+        {isListening ? `Stop taking notes (${segLeftSec}s)` : 'Take notes during the call'}
+      </button>
+      {!isListening && (
+        <p className="text-xs leading-snug text-[#557A5F]">
+          For calls on speaker, with this app open on a second device.
+        </p>
       )}
 
       {isListening && (
         <div className="space-y-2">
           <div className="flex items-center gap-2 rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs font-medium text-[#9B291B]">
             <span className="inline-block h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-[#C83E2B]" />
-            <span>Recording call notes for {member.name} · Registered call</span>
+            <span>Taking notes on your call with {member.name}</span>
           </div>
 
           {cueDrops.length > 0 && (
@@ -836,11 +848,6 @@ export function CallSessionBar({
           )}
         </div>
       )}
-
-      <p className="text-[11px] leading-snug text-[#557A5F]">
-        Works while on speakerphone/desktop; on single-phone cellular calls, OS pauses browser
-        mic—use Quick Debrief on return.
-      </p>
 
       {micNotice && (
         <p role="status" className="rounded-lg bg-white px-3 py-2 text-xs font-medium text-[#9B291B]">
@@ -891,14 +898,34 @@ export function CallSessionBar({
         </div>
       )}
 
-      <button
-        type="button"
-        disabled={isEnding}
-        onClick={() => void finalizeCall()}
-        className="w-full rounded-xl bg-[#1F1A14] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
-      >
-        {isEnding ? 'Saving Call...' : 'End Call & Save'}
-      </button>
+      {called && (
+        <button
+          type="button"
+          disabled={isEnding}
+          onClick={() => void finalizeCall()}
+          className="w-full rounded-xl bg-[#1F1A14] px-4 py-3 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
+        >
+          {isEnding ? 'Saving...' : debriefNotes.trim() ? 'Save Note & Finish' : 'Finish Without a Note'}
+        </button>
+      )}
+
+      {!isListening && pendingChunks.length === 0 && (
+        <div className="flex justify-center gap-6 text-sm font-medium text-[#4A3F32]">
+          {!called && (
+            <button type="button" onClick={markCalled} className="py-1.5 underline">
+              I already called
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={isEnding}
+            onClick={handleCancel}
+            className="py-1.5 underline"
+          >
+            {called ? 'We didn’t talk' : 'Cancel'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -188,7 +188,9 @@ function HomeApp() {
       setSelectedId((prev) =>
         prev && memberData.members.some((m) => m.id === prev)
           ? prev
-          : memberData.members[0]?.id ?? '',
+          : // Return to the person being called if the phone reloaded this page mid-call.
+            (memberData.members.find((m) => readCallBuffer(m.id)?.called) ?? memberData.members[0])
+              ?.id ?? '',
       );
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -655,6 +657,11 @@ function HomeApp() {
     }
   }
 
+  function handleCallCancelled() {
+    setActiveCall(null);
+    setWhisperScreenOpen(false);
+  }
+
   function handleCallEnded(result: EndCallResult) {
     setActiveCall(null);
     setWhisperScreenOpen(false);
@@ -722,6 +729,7 @@ function HomeApp() {
           cueDrops={recentDrops}
           onClose={() => setWhisperScreenOpen(false)}
           onCallEnded={handleCallEnded}
+          onCancel={handleCallCancelled}
           onCaptureSaved={(drop) => {
             setRecentDrops((prev) => [drop, ...prev].slice(0, MAX_CUES));
           }}
@@ -1033,18 +1041,16 @@ function HomeApp() {
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={startingCall}
-                      onClick={handleStartCallFlow}
-                      className="w-full rounded-xl bg-[#2E6F40] px-4 py-3.5 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60"
-                    >
-                      {startingCall
-                        ? 'Starting Call...'
-                        : activeCall?.session.memberId === selectedMember.id
-                          ? `Resume Call · ${selectedMember.name}`
-                          : `📞 Call ${selectedMember.name}`}
-                    </button>
+                    {activeCall?.session.memberId !== selectedMember.id && (
+                      <button
+                        type="button"
+                        disabled={startingCall}
+                        onClick={handleStartCallFlow}
+                        className="w-full rounded-xl bg-[#2E6F40] px-4 py-3.5 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60"
+                      >
+                        {startingCall ? 'Starting Call...' : `📞 Call ${selectedMember.name}`}
+                      </button>
+                    )}
 
                     {postCallNotice && (
                       <div className="rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] px-3 py-2 text-xs font-semibold text-[#2E6F40]">
@@ -1109,6 +1115,7 @@ function HomeApp() {
                           cueDrops={recentDrops}
                           onSkipWhisper={() => {}}
                           onCallEnded={handleCallEnded}
+                          onCancel={handleCallCancelled}
                           onCaptureSaved={(drop) => {
                             setRecentDrops((prev) => [drop, ...prev].slice(0, MAX_CUES));
                           }}

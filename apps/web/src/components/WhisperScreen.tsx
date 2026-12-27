@@ -50,6 +50,7 @@ interface WhisperScreenProps {
   cueDrops: SavedDrop[];
   onClose: () => void;
   onCallEnded: (result: EndCallResult) => void;
+  onCancel: () => void;
   onCaptureSaved: (drop: SavedDrop) => void;
   onAuthError: (err: unknown) => void;
 }
@@ -63,6 +64,7 @@ export function WhisperScreen({
   cueDrops,
   onClose,
   onCallEnded,
+  onCancel,
   onCaptureSaved,
   onAuthError,
 }: WhisperScreenProps) {
@@ -261,7 +263,7 @@ export function WhisperScreen({
         )}
 
         {stage === 'ready' && (
-          <div className="flex flex-1 flex-col justify-between gap-5">
+          <div className="flex flex-1 flex-col justify-center gap-6">
             <div className="flex flex-col items-center gap-3 py-2 text-center">
               <a
                 href={`tel:${member.phoneNumber}`}
@@ -299,9 +301,10 @@ export function WhisperScreen({
                   auth={auth}
                   cueDrops={cueDrops}
                   hideDialButton
-                  initialShowDebrief={dialed}
+                  dialed={dialed}
                   onSkipWhisper={() => {}}
                   onCallEnded={onCallEnded}
+                  onCancel={onCancel}
                   onCaptureSaved={onCaptureSaved}
                   onAuthError={onAuthError}
                 />

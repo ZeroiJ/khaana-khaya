@@ -9,11 +9,22 @@ export interface RecordedClip {
   durationSec: number;
 }
 
+/** Translated text for people who may not read English. */
+export interface RecorderText {
+  recording: string;
+  stop: string;
+  retake: string;
+  sending: string;
+  tryAgain: string;
+  allowMic: string;
+}
+
 interface VoiceRecorderProps {
   disabled?: boolean;
   isSaving?: boolean;
   buttonLabel?: string;
   saveLabel?: string;
+  text?: RecorderText;
   onSave: (clip: RecordedClip) => Promise<boolean>;
 }
 
@@ -22,6 +33,7 @@ export function VoiceRecorder({
   isSaving,
   buttonLabel = 'Tap to Record Voice Note (max 25s)',
   saveLabel = 'Save Note',
+  text,
   onSave,
 }: VoiceRecorderProps) {
   const [status, setStatus] = useState<'idle' | 'recording' | 'recorded'>('idle');
@@ -66,7 +78,10 @@ export function VoiceRecorder({
     clearPreview();
 
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setError('Voice recording is not supported here. Make sure you are on HTTPS in Safari or Chrome.');
+      setError(
+        text?.tryAgain ??
+          'Voice recording is not supported here. Make sure you are on HTTPS in Safari or Chrome.',
+      );
       return;
     }
 
@@ -93,7 +108,7 @@ export function VoiceRecorder({
       recorder.onerror = () => {
         stopMediaTracks();
         setStatus('idle');
-        setError('Recording failed unexpectedly. Please try again.');
+        setError(text?.tryAgain ?? 'Recording failed unexpectedly. Please try again.');
       };
 
       recorder.onstop = () => {
@@ -106,7 +121,7 @@ export function VoiceRecorder({
 
         if (blob.size === 0 || finalMs < 350) {
           setStatus('idle');
-          setError('Clip was too short. Hold and speak for at least 1 second.');
+          setError(text?.tryAgain ?? 'Clip was too short. Hold and speak for at least 1 second.');
           return;
         }
 
@@ -139,7 +154,7 @@ export function VoiceRecorder({
     } catch (err) {
       stopMediaTracks();
       setStatus('idle');
-      setError(describeMicError(err));
+      setError(text?.allowMic ?? describeMicError(err));
     }
   }
 
@@ -188,9 +203,9 @@ export function VoiceRecorder({
           <div className="flex items-center justify-between text-sm font-medium text-[#9B291B]">
             <span className="flex items-center gap-2">
               <span className="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-[#C83E2B]" />
-              Listening...
+              {text?.recording ?? 'Listening...'}
             </span>
-            <span className="tabular-nums">{remainingSec}s left</span>
+            <span className="tabular-nums">{text ? `${Math.ceil(Number(remainingSec))}s` : `${remainingSec}s left`}</span>
           </div>
 
           <div className="h-2 w-full overflow-hidden rounded-full bg-[#F3D5CF]">
@@ -205,17 +220,19 @@ export function VoiceRecorder({
             onClick={stopRecording}
             className="w-full rounded-xl bg-[#C83E2B] px-5 py-3.5 text-base font-semibold text-white transition active:scale-[0.99]"
           >
-            Stop Recording
+            {text?.stop ?? 'Stop Recording'}
           </button>
         </div>
       )}
 
       {status === 'recorded' && clip && previewUrl && (
         <div className="space-y-3 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-4">
-          <div className="flex items-center justify-between text-xs font-medium text-[#6B5E4C]">
-            <span>Recorded {clip.durationSec.toFixed(1)}s clip</span>
-            <span>{Math.max(1, Math.round(clip.blob.size / 1024))} KB</span>
-          </div>
+          {!text && (
+            <div className="flex items-center justify-between text-xs font-medium text-[#6B5E4C]">
+              <span>Recorded {clip.durationSec.toFixed(1)}s clip</span>
+              <span>{Math.max(1, Math.round(clip.blob.size / 1024))} KB</span>
+            </div>
+          )}
 
           <audio controls playsInline preload="metadata" src={previewUrl} className="w-full" />
 
@@ -226,7 +243,7 @@ export function VoiceRecorder({
               onClick={handleRetake}
               className="rounded-xl border border-[#D8CBB2] bg-white px-4 py-3 text-sm font-medium text-[#4A3F32] disabled:opacity-50"
             >
-              Retake
+              {text?.retake ?? 'Retake'}
             </button>
             <button
               type="button"
@@ -234,7 +251,7 @@ export function VoiceRecorder({
               onClick={handleSave}
               className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-3 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
             >
-              {isSaving ? 'Saving & Transcribing...' : saveLabel}
+              {isSaving ? (text?.sending ?? 'Saving & Transcribing...') : saveLabel}
             </button>
           </div>
         </div>
