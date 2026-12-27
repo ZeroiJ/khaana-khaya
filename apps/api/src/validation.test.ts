@@ -28,7 +28,7 @@ import {
   validateSparkCreateInput,
   verifyQuotedHealthRaw,
 } from './lib/validation.ts';
-import { getCalmSpeaker } from './lib/sarvam.ts';
+import { buildWhisperPrompts, getCalmSpeaker } from './lib/sarvam.ts';
 import { SARVAM_LANGUAGES } from '@khaana/shared';
 
 test('validateMemberInput enforces required fields and normalizes Odia', () => {
@@ -285,4 +285,20 @@ test('v0.5.0 quotas and circle/group/cue validators enforce bounds', async () =>
     assert.equal(replaceOk.draft.sourceLang, 'od-IN');
     assert.equal(replaceOk.draft.englishCanonicalText, 'Asked about Maa medicine');
   }
+});
+
+test('buildWhisperPrompts speaks to the user using relation without memberName', () => {
+  const { systemPrompt, userPrompt } = buildWhisperPrompts({
+    relation: 'Grandmother',
+    drops: [
+      {
+        cleanText: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
+        englishCanonicalText: 'Knee has been aching a bit since Tuesday, though I took medicine.',
+      },
+    ],
+  });
+
+  assert.match(systemPrompt, /Speak TO THE USER, never to the relative/);
+  assert.match(userPrompt, /Relation: your grandmother/);
+  assert.equal(userPrompt.includes('Dadi'), false);
 });

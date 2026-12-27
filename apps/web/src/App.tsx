@@ -1,6 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { hasFreshCareState, SARVAM_LANGUAGES, sortMembersByUrgency } from '@khaana/shared';
-import { CallSessionBar, readCallBuffer } from './components/CallSessionBar';
+import { CallSessionBar, clearCallBuffer, readCallBuffer } from './components/CallSessionBar';
 import { ChaiSparkTab } from './components/ChaiSparkTab';
 import { JoinGroupView } from './components/JoinGroupView';
 import {
@@ -19,6 +19,7 @@ import {
   createCircleAccount,
   createMember,
   deleteDrop,
+  deleteMember,
   type EndCallResult,
   fetchGroups,
   fetchHealth,
@@ -119,6 +120,7 @@ function HomeApp() {
   const [newPhone, setNewPhone] = useState('');
   const [newLang, setNewLang] = useState('hi-IN');
   const [addingMember, setAddingMember] = useState(false);
+  const [deletingMemberId, setDeletingMemberId] = useState<string | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
 
   const [speechLang, setSpeechLang] = useState('auto');
@@ -418,6 +420,48 @@ function HomeApp() {
       handleApiFailure(err);
     } finally {
       setAddingMember(false);
+    }
+  }
+
+  async function handleDeleteMember(member: Member) {
+    if (deletingMemberId) return;
+    if (
+      !window.confirm(
+        `Delete ${member.name} and all saved notes/whisper for them? This frees 1 contact slot.`,
+      )
+    ) {
+      return;
+    }
+
+    setActionError(null);
+    setDeletingMemberId(member.id);
+    try {
+      await deleteMember(member.id, auth);
+      clearCallBuffer(member.id);
+      if (activeCall?.session.memberId === member.id) {
+        setActiveCall(null);
+        setWhisperScreenOpen(false);
+      }
+      if (blockedCallNote?.memberId === member.id) {
+        setBlockedCallNote(null);
+      }
+      if (lastDrop?.aboutMemberId === member.id) {
+        setLastDrop(null);
+      }
+      const remaining = sortMembersByUrgency(members.filter((m) => m.id !== member.id));
+      setMembers(remaining);
+      setSelectedId(remaining[0]?.id ?? '');
+      if (remaining.length === 0) {
+        setRecentDrops([]);
+      } else {
+        void fetchMembers(auth)
+          .then((data) => setMembers(data.members))
+          .catch(() => {});
+      }
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setDeletingMemberId(null);
     }
   }
 
@@ -1253,9 +1297,19 @@ function HomeApp() {
                         {languageLabel(selectedMember.preferredLanguage)}
                       </p>
                     </div>
-                    <span className="rounded-full bg-[#FAF6EE] px-3 py-1 text-xs font-medium text-[#6B5E4C]">
-                      {formatDaysLabel(selectedMember.daysSinceLastCall)}
-                    </span>
+                    <div className="flex flex-col items-end gap-1.5">
+                      <span className="rounded-full bg-[#FAF6EE] px-3 py-1 text-xs font-medium text-[#6B5E4C]">
+                        {formatDaysLabel(selectedMember.daysSinceLastCall)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={deletingMemberId === selectedMember.id}
+                        onClick={() => void handleDeleteMember(selectedMember)}
+                        className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-2.5 py-1 text-[11px] font-medium text-[#9B291B] disabled:opacity-50"
+                      >
+                        {deletingMemberId === selectedMember.id ? 'Deleting...' : 'Delete Contact'}
+                      </button>
+                    </div>
                   </div>
 
                   {cuesFull && (

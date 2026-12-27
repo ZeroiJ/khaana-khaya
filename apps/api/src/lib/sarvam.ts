@@ -126,10 +126,17 @@ export async function dictateOrTranscribe(
   };
 }
 
+export type MayuraMode =
+  | 'modern-colloquial'
+  | 'classic-colloquial'
+  | 'formal'
+  | 'code-mixed';
+
 export async function translateText(
   apiKey: string,
   input: string,
   targetLang: string,
+  mode: MayuraMode = 'modern-colloquial',
 ): Promise<string> {
   const clipped = input.trim().slice(0, 1000);
   if (!clipped) return '';
@@ -145,7 +152,7 @@ export async function translateText(
       source_language_code: 'auto',
       target_language_code: getLanguageCode(targetLang, 'translate'),
       model: 'mayura:v1',
-      mode: 'modern-colloquial',
+      mode,
     }),
   });
   if (!res.ok) {
@@ -218,30 +225,43 @@ async function callSarvamChat(
   return cleaned.slice(0, opts.maxChars);
 }
 
-export async function generateWhisperScript(
-  apiKey: string,
-  opts: { memberName: string; relation: string; drops: WhisperDropInput[] },
-): Promise<string> {
+export function buildWhisperPrompts(opts: {
+  relation: string;
+  drops: WhisperDropInput[];
+}): { systemPrompt: string; userPrompt: string } {
   const notes = opts.drops
     .slice(0, 5)
     .map((d, idx) => `${idx + 1}. ${d.englishCanonicalText || d.cleanText}`)
     .join('\n');
 
-  return callSarvamChat(
-    apiKey,
-    'You write a 10-second pre-call voice whisper for a family member. ' +
+  const relation = opts.relation.trim().toLowerCase() || 'relative';
+
+  return {
+    systemPrompt:
+      'You remind the user what to ask before they call a relative. Speak TO THE USER, never to the relative. ' +
+      "Call the relative 'your grandmother', 'your father', 'your mother', etc., never by name. " +
+      'Example: Ask your grandmother how her knee is feeling, and whether the medicine helped. ' +
       'Output exactly 2 warm, natural spoken sentences (25 words max total), plain text only, no markdown or emojis. ' +
       'NEVER include relative time phrases like today, yesterday, last week, recently, or day counts because the audio is cached for future days.',
-    `Person: ${opts.memberName} (${opts.relation})\n` +
-      `Recent notes about them:\n${notes}\n\n` +
-      'Write the timeless 2-sentence spoken reminder:',
-    {
-      maxTokens: 220,
-      temperature: 0.4,
-      maxChars: 400,
-      emptyError: 'Sarvam 105B returned an empty whisper script.',
-    },
-  );
+    userPrompt:
+      `Relation: your ${relation}\n` +
+      `Recent notes:\n${notes}\n\n` +
+      'Write the timeless 2-sentence reminder speaking TO THE USER:',
+  };
+}
+
+export async function generateWhisperScript(
+  apiKey: string,
+  opts: { relation: string; drops: WhisperDropInput[] },
+): Promise<string> {
+  const { systemPrompt, userPrompt } = buildWhisperPrompts(opts);
+
+  return callSarvamChat(apiKey, systemPrompt, userPrompt, {
+    maxTokens: 220,
+    temperature: 0.4,
+    maxChars: 400,
+    emptyError: 'Sarvam 105B returned an empty whisper script.',
+  });
 }
 
 export async function generateSparkQuestion(

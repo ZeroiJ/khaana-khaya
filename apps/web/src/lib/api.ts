@@ -235,6 +235,13 @@ export async function createMember(
   return data.member;
 }
 
+export async function deleteMember(
+  memberId: string,
+  auth: string | AuthCredentials,
+): Promise<{ ok: boolean; deletedMemberId: string }> {
+  return deleteJson(`/api/members/${encodeURIComponent(memberId)}`, auth);
+}
+
 export async function seedDemoFamily(auth: string | AuthCredentials): Promise<void> {
   await postJson<{ ok: boolean }>('/api/demo/seed', {}, auth);
 }

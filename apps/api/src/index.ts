@@ -407,7 +407,6 @@ async function refreshWhisperForMember(
   if (drops.length === 0) return null;
 
   const englishScript = await generateWhisperScript(apiKey, {
-    memberName: member.name,
     relation: member.relation,
     drops: drops.map((d) => ({
       cleanText: d.clean_text,
@@ -416,7 +415,9 @@ async function refreshWhisperForMember(
   });
 
   const whisperText =
-    targetLang === 'en-IN' ? englishScript : await translateText(apiKey, englishScript, targetLang);
+    targetLang === 'en-IN'
+      ? englishScript
+      : await translateText(apiKey, englishScript, targetLang, 'classic-colloquial');
 
   const audioMp3 = await synthesizeWhisperMp3(apiKey, whisperText, targetLang);
   const updatedAt = Date.now();
@@ -903,6 +904,32 @@ app.post('/api/members', guardMutation, async (c) => {
     },
     201,
   );
+});
+
+app.delete('/api/members/:id', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const id = c.req.param('id');
+
+  const existing = await c.env.DB.prepare(
+    'SELECT id FROM members WHERE id = ? AND circle_id = ?',
+  )
+    .bind(id, circleId)
+    .first<{ id: string }>();
+
+  if (!existing) {
+    return c.json({ error: 'Member not found.' }, 404);
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM voice_drops WHERE about_member_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM whispers WHERE member_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM care_states WHERE member_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM call_sessions WHERE member_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM sparks WHERE member_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM members WHERE id = ? AND circle_id = ?').bind(id, circleId),
+  ]);
+
+  return c.json({ ok: true, deletedMemberId: id });
 });
 
 app.post('/api/demo/seed', guardMutation, async (c) => {

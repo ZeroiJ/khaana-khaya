@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.1] - 2026-12-27 (User-Directed Whisper Prompt, Classic-Colloquial & Delete Contact)
+
+### Added & Changed
+- **User-Directed Whisper Prompt & Natural Marathi (`apps/api/src/lib/sarvam.ts`, `apps/api/src/index.ts`):**
+  - Updated `translateText` to accept optional `MayuraMode` (`'modern-colloquial' | 'classic-colloquial' | 'formal' | 'code-mixed'`) and passed `'classic-colloquial'` in `refreshWhisperForMember` for natural native-language whispers with fewer English loanwords.
+  - Updated `generateWhisperScript` via `buildWhisperPrompts` to pass `Relation: your <relation>` without `memberName` (preventing `"Dadi"` -> `"दादा"` corruption and ensuring whispers speak TO THE USER about `'your grandmother'` -> `आजी`).
+- **Delete Contact Endpoint & UI (`apps/api/src/index.ts`, `apps/web/src/lib/api.ts`, `apps/web/src/App.tsx`):**
+  - Added `DELETE /api/members/:id` (`guardMutation`) verifying circle ownership and cleanly deleting associated `voice_drops`, `whispers`, `care_states`, `call_sessions`, `sparks`, and `members` rows in a single D1 batch.
+  - Added `deleteMember` client helper and confirmed **Delete Contact** button in the **Contacts** tab clearing `khaya_call_log_<id>` and freeing slots under the 5-contact limit.
+
 ## [0.5.0] - 2026-12-27 (Creator Accounts, Guest Groups, 5-Cue Lifecycle & 3-Tab Phone UI)
 
 ### Added & Changed
