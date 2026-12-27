@@ -71,9 +71,9 @@
   - [x] **Chai Spark (`/spark/:token`):** `POST /api/sparks`, audio stream, atomic single-reply `POST /api/sparks/:token/reply`, WhatsApp/Copy share.
   - [x] **Whisper-First → Dial:** Plays cached 10s whisper first, then reveals `tel:` Call link.
 - **Tonight's Dec 26 Additions (Call Session + Capture + Debrief):**
-  - [ ] **Registered-Contact Call Session Guard (`apps/api` + `apps/web`):** Listening/recording only activates when the user explicitly taps **"Call [Name]"** inside the web app for a registered `members` contact (`call_sessions` / `activeCallMemberId` + visible `"Recording Call Notes"` indicator + Stop button — never covert).
-  - [ ] **Chunked Speakerphone Companion + `localStorage` Buffer (`apps/web`):** Captures `<=20–25s` rolling chunks while on speakerphone/companion device (staying safely under Sarvam's `30s` REST cap), buffers pending clips/transcripts in `localStorage` on network hiccups, and syncs each chunk to `POST /api/drops` (`kind="call_capture"`).
-  - [ ] **Honest `tel:` OS Mic-Steal Fallback + Debrief (`POST /api/debrief`):** Because iOS Safari / Android Chrome release mic access when `tel:` opens the native Phone app, detect `track.onended` / mic stop gracefully and keep a 1-tap **"Finished Call? Quick 25s Debrief"** bar ready on return (`POST /api/debrief` updates `last_called_at`, saves notes, and refreshes cached whisper).
+  - [x] **Registered-Contact Call Session Guard (`apps/api` + `apps/web`):** Listening/recording only activates when the user explicitly taps **"Call [Name]"** inside the web app for a registered `members` contact (`call_sessions` / `activeCallMemberId` + visible `"Recording Call Notes"` indicator + Stop button — never covert).
+  - [x] **Chunked Speakerphone Companion + `localStorage` Buffer (`apps/web`):** Captures `<=20–25s` rolling chunks while on speakerphone/companion device (staying safely under Sarvam's `30s` REST cap), buffers pending clips/transcripts in `localStorage` on network hiccups, and syncs each chunk to `POST /api/drops` (`kind="call_capture"`).
+  - [x] **Honest `tel:` OS Mic-Steal Fallback + Debrief (`POST /api/debrief`):** Because iOS Safari / Android Chrome release mic access when `tel:` opens the native Phone app, detect `track.onended` / mic stop gracefully and keep a 1-tap **"Finished Call? Quick 25s Debrief"** bar ready on return (`POST /api/calls/:id/end` updates `last_called_at`, saves notes, and refreshes cached whisper).
   - [ ] **End of Dec 26 (before 11:00 PM IST):** Push Day-2 commit, re-submit `#uForm` (`days: 2` streak!), and post Day-2 build updates on X (`@SarvamAI` `@SarvamForDevs`).
 
 ---
@@ -82,11 +82,11 @@
 > **Goal:** Complete `Sarvam Prism` Care Radar + post-call 25s debrief so the **entire Core Wingman product is finished** at the end of Day 3.
 
 - **Sujal (`apps/api`):**
-  - [ ] **`Sarvam Prism` Care Radar (`POST /api/members/:id/radar/refresh`):** Compute `daysSinceLastCall` and promise age in TypeScript; extract health mentions from **`rawTranscript`** (`105B`) alongside labeled English translation; call `POST /v2/systemone` (`sarvam-prism`) with English canonical state (`health_or_stress_cue`, `promise_overdue`, `emotional_tone`, `next_action`).
-  - [ ] **Post-Call Debrief (`POST /api/debrief`):** `<=25s` wrap-up updates `lastCalledAt`, resolves promises, refreshes care state + pre-cached whisper.
+  - [x] **`Sarvam Prism` Care Radar (`POST /api/members/:id/radar/refresh`):** Compute `daysSinceLastCall` and promise age in TypeScript; extract health mentions from **`rawTranscript`** (`105B`) alongside labeled English translation; call `POST /v2/systemone` (`sarvam-prism`) with English canonical state (`health_or_stress_cue`, `promise_overdue`, `emotional_tone`, `next_action`).
+  - [x] **Post-Call Debrief (`POST /api/calls/:sessionId/end`):** `<=25s` wrap-up updates `lastCalledAt`, resolves promises (`POST /api/members/:id/promises/resolve`), refreshes care state + pre-cached whisper.
 - **Archi (`apps/web` + Growth):**
-  - [ ] **Family Radar UI:** Cards sorted by Prism urgency showing dynamic `daysSinceLastCall`, pending promises, and **exact raw-transcript quote + labeled `(Translated)` line** (zero diagnoses).
-  - [ ] **Post-Call Debrief UI:** 25s quick wrap-up modal after tapping Call + PWA icon/install polish.
+  - [x] **Family Radar UI:** Cards sorted by Prism urgency showing dynamic `daysSinceLastCall`, pending promises, and **exact raw-transcript quote + labeled `(Translated)` line** (zero diagnoses).
+  - [x] **Post-Call Debrief UI:** 25s quick wrap-up modal after tapping Call + PWA icon/install polish.
   - [ ] End-to-end Core Wingman QA across both phones/desktops; push Day-3 commits + `#uForm` + social posts.
 
 ---
@@ -95,8 +95,8 @@
 > **Goal:** Add **one** cleanly scoped standout bonus, then **freeze features** by tonight.
 
 - **Decision Gate (Morning Dec 28 — Pick ONE):**
-  - **Path A — Sunday Adda (Weekly Family Recap Tab):** `105B` plans `<=500`-char segments; `GET /api/adda/:id/segment/:idx/audio` translates (`Mayura <=1,000` chars) & streams MP3 **1 segment per Worker request**; Archi builds sequential player tab.
-  - **Path B — `Content Studio` Voice Cloning:** Upload 10–15s reference sample (`POST /voices/create`) so Chai Sparks / whispers play in your/family's cloned voice via `/voices/clone/stream` (fallback to `bulbul:v4-flash`).
+  - [x] **Path A — Sunday Adda (Weekly Family Recap Tab):** `105B` plans `<=420`-char segments; `POST /api/adda/:episodeId/segment/:idx/prepare` translates (`Mayura <=1,000` chars) & caches MP3 (`GET .../audio`) **1 segment per Worker request**; sequential player tab built (`AddaPanel.tsx`).
+  - **Path B — `Content Studio` Voice Cloning:** *(Cut per 1-bonus scope rule — Path A chosen).*
 - **Both (Evening Dec 28):** **FEATURE FREEZE.** No new features after tonight—only bug fixes and polish on Day 5. Push Day-4 commits + `#uForm` + social posts.
 
 ---

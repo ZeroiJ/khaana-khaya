@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0] - 2026-12-26 (Day 3–4 Feature Freeze — Sarvam Prism Care Radar & Sunday Adda)
+
+### Added & Changed
+- **Schema & Migration (`apps/api/schema.sql`, `apps/api/migrations/0004_radar_and_adda.sql`):**
+  - Added `adda_episodes` and `adda_segments` tables for per-segment cached weekly audio digests.
+- **Sarvam Prism Care Radar (`apps/api/src/lib/sarvam.ts`, `apps/api/src/lib/validation.ts`, `apps/api/src/index.ts`):**
+  - Added `extractCareInsights` (`sarvam-105b-conversations`) with strict `verifyQuotedHealthRaw` grounding so health quotes come verbatim from actual transcripts and never hallucinate or diagnose.
+  - Added `scoreCareRadarWithPrism` (`POST /v2/systemone`, `model: "sarvam-prism"`) with English canonical state + TypeScript `daysSinceLastCall` (`call_now` `noul`, `urgency` `choice`, `emotional_tone` `score`).
+  - Added `POST /api/members/:id/radar/refresh`, `POST /api/members/:id/promises/resolve`, background `scheduleMemberRefresh` (`waitUntil`), `careState` join on `GET /api/members` (sorted by urgency), and seeded `care_states` inside `POST /api/demo/seed`.
+- **Sunday Adda Weekly Recap (`apps/api/src/index.ts`, `apps/web/src/components/AddaPanel.tsx`):**
+  - Added `generateAddaEpisodeScript`, `GET /api/adda/latest`, `POST /api/adda/generate`, `POST /api/adda/:episodeId/segment/:idx/prepare` (1 segment per request: `Mayura` + `Bulbul` MP3 cached in D1), and `GET /api/adda/:episodeId/segment/:idx/audio` (`serveMp3WithRange`).
+- **PWA Tabs & Radar UI (`apps/web/src/App.tsx`, `apps/web/src/components/RadarPanel.tsx`):**
+  - Added **Wingman** | **Family Radar** | **Sunday Adda** navigation, urgency dots & sorting on contact pills, inline **Care Insights** card with verbatim health quote + `(Translated)` + 1-tap `Done` promise resolution, ranked `RadarPanel`, and sequential `AddaPanel` player.
+
 ## [0.2.1] - 2026-12-26 (Verified Call Sessions, Rolling 20s Capture & Quick Debrief)
 
 ### Added & Changed

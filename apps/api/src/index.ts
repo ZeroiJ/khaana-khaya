@@ -1,10 +1,21 @@
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
-import { daysSinceLastCall, isSupportedLanguageCode, normalizeLanguageCode } from '@khaana/shared';
 import {
+  type CareStateSummary,
+  daysSinceLastCall,
+  isSupportedLanguageCode,
+  normalizeLanguageCode,
+  sortMembersByUrgency,
+  type UrgencyChoice,
+} from '@khaana/shared';
+import {
+  type AddaSegmentDraft,
   dictateOrTranscribe,
+  extractCareInsights,
+  generateAddaEpisodeScript,
   generateSparkQuestion,
   generateWhisperScript,
+  scoreCareRadarWithPrism,
   synthesizeWhisperMp3,
   translateText,
 } from './lib/sarvam.ts';
@@ -12,11 +23,15 @@ import {
   checkRateLimit,
   isValidSparkToken,
   parseByteRange,
+  parseJsonSafely,
+  parseSegmentIndex,
   type RateBucketEntry,
+  validateAddaGenerateInput,
   validateAudioUpload,
   validateCallDropSession,
   validateCallStartInput,
   validateMemberInput,
+  validateResolvePromiseInput,
   validateSourceLang,
   validateSparkCreateInput,
 } from './lib/validation.ts';
@@ -40,6 +55,21 @@ interface MemberRow {
   whisper_text: string | null;
   has_whisper: number;
   whisper_updated_at: number | null;
+  quoted_health_raw: string | null;
+  quoted_health_english: string | null;
+  pending_promises_json: string | null;
+  emotional_tone: number | null;
+  urgency_choice: string | null;
+  call_now_prob: number | null;
+  care_updated_at: number | null;
+}
+
+interface MemberBase {
+  id: string;
+  name: string;
+  relation: string;
+  preferred_language: string;
+  last_called_at: number | null;
 }
 
 interface DropRow {
@@ -147,6 +177,24 @@ async function ensureStarterMembers(db: D1Database): Promise<void> {
 }
 
 function serializeMember(row: MemberRow) {
+  const careState: CareStateSummary | null =
+    row.care_updated_at != null
+      ? {
+          quotedHealthRaw: row.quoted_health_raw,
+          quotedHealthEnglish: row.quoted_health_english,
+          pendingPromises: parseJsonSafely<string[]>(row.pending_promises_json ?? '[]') ?? [],
+          emotionalTone: row.emotional_tone,
+          urgencyChoice:
+            row.urgency_choice === 'today' ||
+            row.urgency_choice === 'this_week' ||
+            row.urgency_choice === 'can_wait'
+              ? (row.urgency_choice as UrgencyChoice)
+              : null,
+          callNowProb: row.call_now_prob,
+          updatedAt: row.care_updated_at,
+        }
+      : null;
+
   return {
     id: row.id,
     circleId: row.circle_id,
@@ -159,6 +207,7 @@ function serializeMember(row: MemberRow) {
     hasWhisper: Boolean(row.has_whisper),
     whisperText: row.whisper_text ?? null,
     whisperUpdatedAt: row.whisper_updated_at ?? null,
+    careState,
   };
 }
 
@@ -253,21 +302,120 @@ async function refreshWhisperForMember(
   return { whisperText, languageCode: targetLang, updatedAt };
 }
 
-function scheduleWhisperRefresh(
-  c: Context<{ Bindings: Env }>,
-  member: { id: string; name: string; relation: string; preferred_language: string },
-) {
-  const bgRefresh = refreshWhisperForMember(
-    c.env.DB,
-    c.env.SARVAM_API_KEY,
-    member,
-    normalizeLanguageCode(member.preferred_language),
-  ).catch((err) => console.error('Background whisper refresh failed:', err));
+async function refreshRadarForMember(
+  db: D1Database,
+  apiKey: string,
+  member: MemberBase,
+  nowMs: number = Date.now(),
+): Promise<CareStateSummary | null> {
+  const { results: drops } = await db
+    .prepare(
+      `SELECT id, kind, raw_transcript, clean_text, english_canonical_text
+       FROM voice_drops
+       WHERE about_member_id = ?
+       ORDER BY created_at DESC
+       LIMIT 6`,
+    )
+    .bind(member.id)
+    .all<{
+      id: string;
+      kind: string;
+      raw_transcript: string;
+      clean_text: string;
+      english_canonical_text: string;
+    }>();
 
+  if (drops.length === 0) return null;
+
+  const mappedDrops = drops.map((d) => ({
+    id: d.id,
+    kind: d.kind,
+    rawTranscript: d.raw_transcript,
+    cleanText: d.clean_text,
+    englishCanonicalText: d.english_canonical_text,
+  }));
+
+  const insights = await extractCareInsights(apiKey, {
+    memberName: member.name,
+    relation: member.relation,
+    drops: mappedDrops,
+  });
+
+  const scores = await scoreCareRadarWithPrism(apiKey, {
+    member: { name: member.name, relation: member.relation },
+    daysSinceLastCall: daysSinceLastCall(member.last_called_at, nowMs),
+    noteCount: mappedDrops.length,
+    recentNotesEnglish: mappedDrops.map((d) => d.englishCanonicalText || d.cleanText),
+    hasHealthMention: Boolean(insights.healthQuoteRaw),
+    healthMentionEnglish: insights.healthQuoteEnglish,
+    pendingPromises: insights.pendingPromises,
+  });
+
+  await db
+    .prepare(
+      `INSERT INTO care_states
+         (member_id, quoted_health_raw, quoted_health_english, pending_promises_json, emotional_tone, urgency_choice, call_now_prob, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(member_id) DO UPDATE SET
+         quoted_health_raw = excluded.quoted_health_raw,
+         quoted_health_english = excluded.quoted_health_english,
+         pending_promises_json = excluded.pending_promises_json,
+         emotional_tone = excluded.emotional_tone,
+         urgency_choice = excluded.urgency_choice,
+         call_now_prob = excluded.call_now_prob,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(
+      member.id,
+      insights.healthQuoteRaw,
+      insights.healthQuoteEnglish,
+      JSON.stringify(insights.pendingPromises),
+      scores.emotionalTone,
+      scores.urgencyChoice,
+      scores.callNowProb,
+      nowMs,
+    )
+    .run();
+
+  return {
+    quotedHealthRaw: insights.healthQuoteRaw,
+    quotedHealthEnglish: insights.healthQuoteEnglish,
+    pendingPromises: insights.pendingPromises,
+    emotionalTone: scores.emotionalTone,
+    urgencyChoice: scores.urgencyChoice,
+    callNowProb: scores.callNowProb,
+    updatedAt: nowMs,
+  };
+}
+
+function scheduleMemberRefresh(
+  c: Context<{ Bindings: Env }>,
+  member: MemberBase,
+  opts: { whisper: boolean; radar: boolean } = { whisper: true, radar: true },
+) {
+  const tasks: Promise<unknown>[] = [];
+  if (opts.whisper) {
+    tasks.push(
+      refreshWhisperForMember(
+        c.env.DB,
+        c.env.SARVAM_API_KEY,
+        member,
+        normalizeLanguageCode(member.preferred_language),
+      ).catch((err) => console.error('Background whisper refresh failed:', err)),
+    );
+  }
+  if (opts.radar) {
+    tasks.push(
+      refreshRadarForMember(c.env.DB, c.env.SARVAM_API_KEY, member).catch((err) =>
+        console.error('Background radar refresh failed:', err),
+      ),
+    );
+  }
+  const job = Promise.allSettled(tasks);
   try {
-    c.executionCtx.waitUntil(bgRefresh);
+    c.executionCtx.waitUntil(job);
   } catch {
-    void bgRefresh;
+    void job;
   }
 }
 
@@ -362,13 +510,16 @@ app.get('/api/members', async (c) => {
        m.last_called_at, m.created_at,
        w.whisper_text,
        CASE WHEN w.audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_whisper,
-       w.updated_at AS whisper_updated_at
+       w.updated_at AS whisper_updated_at,
+       cs.quoted_health_raw, cs.quoted_health_english, cs.pending_promises_json,
+       cs.emotional_tone, cs.urgency_choice, cs.call_now_prob, cs.updated_at AS care_updated_at
      FROM members m
      LEFT JOIN whispers w ON w.member_id = m.id
+     LEFT JOIN care_states cs ON cs.member_id = m.id
      ORDER BY m.created_at ASC`,
   ).all<MemberRow>();
 
-  return c.json({ members: results.map(serializeMember) });
+  return c.json({ members: sortMembersByUrgency(results.map(serializeMember)) });
 });
 
 app.post('/api/members', guardMutation, async (c) => {
@@ -407,6 +558,7 @@ app.post('/api/members', guardMutation, async (c) => {
         hasWhisper: false,
         whisperText: null,
         whisperUpdatedAt: null,
+        careState: null,
       },
     },
     201,
@@ -518,6 +670,45 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
     },
   ];
 
+  const demoCareStates = [
+    {
+      memberId: 'member-dadi',
+      healthRaw: 'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
+      healthEnglish: 'Knee has been aching a bit since Tuesday, though I took medicine.',
+      promisesJson: '[]',
+      tone: 1.8,
+      urgency: 'today',
+      prob: 0.91,
+    },
+    {
+      memberId: 'member-papa',
+      healthRaw: null,
+      healthEnglish: null,
+      promisesJson: '["Book Friday Pune train tickets for Papa"]',
+      tone: 2.3,
+      urgency: 'this_week',
+      prob: 0.74,
+    },
+    {
+      memberId: 'member-maa',
+      healthRaw: null,
+      healthEnglish: null,
+      promisesJson: '[]',
+      tone: 3.4,
+      urgency: 'can_wait',
+      prob: 0.32,
+    },
+    {
+      memberId: 'member-bestie',
+      healthRaw: null,
+      healthEnglish: null,
+      promisesJson: '[]',
+      tone: 3.1,
+      urgency: 'today',
+      prob: 0.68,
+    },
+  ];
+
   const statements: D1PreparedStatement[] = [
     ...demoMembers.map((m) =>
       c.env.DB.prepare(
@@ -552,6 +743,29 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
            audio_mp3 = NULL,
            updated_at = excluded.updated_at`,
       ).bind(w.memberId, w.text, now),
+    ),
+    ...demoCareStates.map((cs) =>
+      c.env.DB.prepare(
+        `INSERT INTO care_states (member_id, quoted_health_raw, quoted_health_english, pending_promises_json, emotional_tone, urgency_choice, call_now_prob, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(member_id) DO UPDATE SET
+           quoted_health_raw = excluded.quoted_health_raw,
+           quoted_health_english = excluded.quoted_health_english,
+           pending_promises_json = excluded.pending_promises_json,
+           emotional_tone = excluded.emotional_tone,
+           urgency_choice = excluded.urgency_choice,
+           call_now_prob = excluded.call_now_prob,
+           updated_at = excluded.updated_at`,
+      ).bind(
+        cs.memberId,
+        cs.healthRaw,
+        cs.healthEnglish,
+        cs.promisesJson,
+        cs.tone,
+        cs.urgency,
+        cs.prob,
+        now,
+      ),
     ),
   ];
 
@@ -614,9 +828,11 @@ app.post('/api/drops', guardMutation, async (c) => {
   const callSessionRaw = form.get('callSessionId');
   const callSessionId = typeof callSessionRaw === 'string' ? callSessionRaw.trim() : '';
 
-  const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
+  const member = await c.env.DB.prepare(
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ?',
+  )
     .bind(aboutMemberId)
-    .first<{ id: string }>();
+    .first<MemberBase>();
   if (!member) {
     return c.json({ error: 'Member not found.' }, 404);
   }
@@ -658,6 +874,10 @@ app.post('/api/drops', guardMutation, async (c) => {
     kind,
     createdAt,
   });
+
+  if (kind !== 'call_capture') {
+    scheduleMemberRefresh(c, member, { whisper: false, radar: true });
+  }
 
   return c.json(
     {
@@ -865,11 +1085,12 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
       );
 
   if (hasCapturedDrops) {
-    scheduleWhisperRefresh(c, {
+    scheduleMemberRefresh(c, {
       id: session.member_id,
       name: session.name,
       relation: session.relation,
       preferred_language: session.preferred_language,
+      last_called_at: now,
     });
   }
 
@@ -1043,7 +1264,7 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
   if (!isValidSparkToken(token)) return c.json({ error: 'Spark not found.' }, 404);
 
   const spark = await c.env.DB.prepare(
-    `SELECT s.id, s.member_id, s.status, m.name, m.relation, m.preferred_language
+    `SELECT s.id, s.member_id, s.status, m.name, m.relation, m.preferred_language, m.last_called_at
      FROM sparks s
      JOIN members m ON m.id = s.member_id
      WHERE s.token = ?`,
@@ -1056,6 +1277,7 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
       name: string;
       relation: string;
       preferred_language: string;
+      last_called_at: number | null;
     }>();
 
   if (!spark) return c.json({ error: 'Spark not found.' }, 404);
@@ -1101,11 +1323,12 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
     createdAt,
   });
 
-  scheduleWhisperRefresh(c, {
+  scheduleMemberRefresh(c, {
     id: spark.member_id,
     name: spark.name,
     relation: spark.relation,
     preferred_language: spark.preferred_language,
+    last_called_at: spark.last_called_at,
   });
 
   return c.json(
@@ -1123,6 +1346,301 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
     },
     201,
   );
+});
+
+app.post('/api/members/:id/radar/refresh', guardMutation, async (c) => {
+  const memberId = c.req.param('id');
+  const member = await c.env.DB.prepare(
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ?',
+  )
+    .bind(memberId)
+    .first<MemberBase>();
+
+  if (!member) return c.json({ error: 'Member not found.' }, 404);
+
+  const careState = await refreshRadarForMember(c.env.DB, c.env.SARVAM_API_KEY, member);
+  if (!careState) {
+    return c.json({ error: 'Record at least one voice drop for this contact first.' }, 400);
+  }
+
+  return c.json({ ok: true, careState });
+});
+
+app.post('/api/members/:id/promises/resolve', guardMutation, async (c) => {
+  const memberId = c.req.param('id');
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateResolvePromiseInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const member = await c.env.DB.prepare(
+    'SELECT id, name, relation, preferred_language, last_called_at FROM members WHERE id = ?',
+  )
+    .bind(memberId)
+    .first<MemberBase>();
+  if (!member) return c.json({ error: 'Member not found.' }, 404);
+
+  const existing = await c.env.DB.prepare(
+    `SELECT quoted_health_raw, quoted_health_english, pending_promises_json, emotional_tone, urgency_choice, call_now_prob
+     FROM care_states WHERE member_id = ?`,
+  )
+    .bind(memberId)
+    .first<{
+      quoted_health_raw: string | null;
+      quoted_health_english: string | null;
+      pending_promises_json: string;
+      emotional_tone: number | null;
+      urgency_choice: string | null;
+      call_now_prob: number | null;
+    }>();
+
+  if (!existing) return c.json({ error: 'No pending promises found.' }, 400);
+
+  const currentList = parseJsonSafely<string[]>(existing.pending_promises_json) ?? [];
+  let nextPromises: string[];
+  if (parsed.index !== undefined) {
+    if (parsed.index >= currentList.length) {
+      return c.json({ error: 'Promise index out of range.' }, 400);
+    }
+    nextPromises = currentList.filter((_, idx) => idx !== parsed.index);
+  } else {
+    const target = (parsed.promise ?? '').toLowerCase();
+    const foundIdx = currentList.findIndex((p) => p.trim().toLowerCase() === target);
+    if (foundIdx < 0) return c.json({ error: 'Promise not found.' }, 400);
+    nextPromises = currentList.filter((_, idx) => idx !== foundIdx);
+  }
+
+  let emotionalTone = existing.emotional_tone ?? 2;
+  let urgencyChoice: UrgencyChoice =
+    existing.urgency_choice === 'today' ||
+    existing.urgency_choice === 'this_week' ||
+    existing.urgency_choice === 'can_wait'
+      ? (existing.urgency_choice as UrgencyChoice)
+      : 'this_week';
+  let callNowProb = existing.call_now_prob ?? 0.5;
+
+  const { results: drops } = await c.env.DB.prepare(
+    `SELECT clean_text, english_canonical_text
+     FROM voice_drops WHERE about_member_id = ? ORDER BY created_at DESC LIMIT 6`,
+  )
+    .bind(memberId)
+    .all<{ clean_text: string; english_canonical_text: string }>();
+
+  const now = Date.now();
+  try {
+    const scores = await scoreCareRadarWithPrism(c.env.SARVAM_API_KEY, {
+      member: { name: member.name, relation: member.relation },
+      daysSinceLastCall: daysSinceLastCall(member.last_called_at, now),
+      noteCount: drops.length,
+      recentNotesEnglish: drops.map((d) => d.english_canonical_text || d.clean_text),
+      hasHealthMention: Boolean(existing.quoted_health_raw),
+      healthMentionEnglish: existing.quoted_health_english,
+      pendingPromises: nextPromises,
+    });
+    emotionalTone = scores.emotionalTone;
+    urgencyChoice = scores.urgencyChoice;
+    callNowProb = scores.callNowProb;
+  } catch (err) {
+    console.warn('Prism re-score on promise resolve failed, keeping prior scores:', err);
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE care_states
+     SET pending_promises_json = ?, emotional_tone = ?, urgency_choice = ?, call_now_prob = ?, updated_at = ?
+     WHERE member_id = ?`,
+  )
+    .bind(JSON.stringify(nextPromises), emotionalTone, urgencyChoice, callNowProb, now, memberId)
+    .run();
+
+  return c.json({
+    ok: true,
+    careState: {
+      quotedHealthRaw: existing.quoted_health_raw,
+      quotedHealthEnglish: existing.quoted_health_english,
+      pendingPromises: nextPromises,
+      emotionalTone,
+      urgencyChoice,
+      callNowProb,
+      updatedAt: now,
+    },
+  });
+});
+
+app.get('/api/adda/latest', async (c) => {
+  const row = await c.env.DB.prepare(
+    'SELECT id, target_lang, title, segments_json, created_at FROM adda_episodes ORDER BY created_at DESC LIMIT 1',
+  ).first<{
+    id: string;
+    target_lang: string;
+    title: string;
+    segments_json: string;
+    created_at: number;
+  }>();
+
+  if (!row) return c.json({ episode: null });
+
+  const drafts = parseJsonSafely<AddaSegmentDraft[]>(row.segments_json) ?? [];
+  const { results: prepared } = await c.env.DB.prepare(
+    `SELECT idx, text_native, CASE WHEN audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_audio
+     FROM adda_segments WHERE episode_id = ? ORDER BY idx ASC`,
+  )
+    .bind(row.id)
+    .all<{ idx: number; text_native: string; has_audio: number }>();
+
+  const preparedMap = new Map(prepared.map((p) => [p.idx, p]));
+  const segments = drafts.map((seg, idx) => {
+    const prep = preparedMap.get(idx);
+    return {
+      idx,
+      speakerLabel: seg.speakerLabel,
+      memberName: seg.memberName,
+      textEnglish: seg.textEnglish,
+      textNative: prep?.text_native ?? null,
+      hasAudio: Boolean(prep?.has_audio),
+    };
+  });
+
+  return c.json({
+    episode: {
+      id: row.id,
+      targetLang: row.target_lang,
+      title: row.title,
+      createdAt: row.created_at,
+      segments,
+    },
+  });
+});
+
+app.post('/api/adda/generate', guardMutation, async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown> | null;
+  const parsed = validateAddaGenerateInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  const { results: notes } = await c.env.DB.prepare(
+    `SELECT vd.english_canonical_text, vd.kind, m.name AS member_name, m.relation
+     FROM voice_drops vd
+     JOIN members m ON m.id = vd.about_member_id
+     ORDER BY vd.created_at DESC
+     LIMIT 12`,
+  ).all<{
+    english_canonical_text: string;
+    kind: string;
+    member_name: string;
+    relation: string;
+  }>();
+
+  if (notes.length === 0) {
+    return c.json({ error: 'Record a voice drop or load Demo Family first.' }, 400);
+  }
+
+  const script = await generateAddaEpisodeScript(
+    c.env.SARVAM_API_KEY,
+    notes.map((n) => ({
+      memberName: n.member_name,
+      relation: n.relation,
+      englishCanonicalText: n.english_canonical_text,
+      kind: n.kind,
+    })),
+  );
+
+  const id = `adda-${crypto.randomUUID()}`;
+  const createdAt = Date.now();
+  await c.env.DB.prepare(
+    'INSERT INTO adda_episodes (id, target_lang, title, segments_json, created_at) VALUES (?, ?, ?, ?, ?)',
+  )
+    .bind(id, parsed.targetLang, script.title, JSON.stringify(script.segments), createdAt)
+    .run();
+
+  return c.json(
+    {
+      ok: true,
+      episode: {
+        id,
+        targetLang: parsed.targetLang,
+        title: script.title,
+        createdAt,
+        segments: script.segments.map((seg, idx) => ({
+          idx,
+          ...seg,
+          textNative: null,
+          hasAudio: false,
+        })),
+      },
+    },
+    201,
+  );
+});
+
+app.post('/api/adda/:episodeId/segment/:idx/prepare', guardMutation, async (c) => {
+  const episodeId = c.req.param('episodeId').trim();
+  const rawIdx = c.req.param('idx').trim();
+
+  const episode = await c.env.DB.prepare(
+    'SELECT id, target_lang, segments_json FROM adda_episodes WHERE id = ?',
+  )
+    .bind(episodeId)
+    .first<{ id: string; target_lang: string; segments_json: string }>();
+
+  if (!episode) return c.json({ error: 'Adda episode not found.' }, 404);
+
+  const segments = parseJsonSafely<AddaSegmentDraft[]>(episode.segments_json) ?? [];
+  const idx = parseSegmentIndex(rawIdx, segments.length);
+  if (idx === null) return c.json({ error: 'Invalid segment index.' }, 400);
+
+  const existing = await c.env.DB.prepare(
+    `SELECT text_native, CASE WHEN audio_mp3 IS NOT NULL THEN 1 ELSE 0 END AS has_audio
+     FROM adda_segments WHERE episode_id = ? AND idx = ?`,
+  )
+    .bind(episodeId, idx)
+    .first<{ text_native: string; has_audio: number }>();
+
+  if (existing && existing.has_audio) {
+    return c.json({ ok: true, idx, textNative: existing.text_native, cached: true });
+  }
+
+  const seg = segments[idx];
+  const targetLang = normalizeLanguageCode(episode.target_lang);
+  const textNative =
+    targetLang === 'en-IN'
+      ? seg.textEnglish
+      : await translateText(c.env.SARVAM_API_KEY, seg.textEnglish, targetLang);
+
+  const audioMp3 = await synthesizeWhisperMp3(c.env.SARVAM_API_KEY, textNative, targetLang);
+  const updatedAt = Date.now();
+
+  await c.env.DB.prepare(
+    `INSERT INTO adda_segments (episode_id, idx, text_native, audio_mp3, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(episode_id, idx) DO UPDATE SET
+       text_native = excluded.text_native,
+       audio_mp3 = excluded.audio_mp3,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(episodeId, idx, textNative, audioMp3, updatedAt)
+    .run();
+
+  return c.json({ ok: true, idx, textNative, cached: false });
+});
+
+app.get('/api/adda/:episodeId/segment/:idx/audio', async (c) => {
+  const episodeId = c.req.param('episodeId').trim();
+  const rawIdx = c.req.param('idx').trim();
+  if (!/^\d+$/.test(rawIdx)) return c.json({ error: 'Invalid segment index.' }, 400);
+  const idx = Number(rawIdx);
+
+  const row = await c.env.DB.prepare(
+    'SELECT audio_mp3 FROM adda_segments WHERE episode_id = ? AND idx = ?',
+  )
+    .bind(episodeId, idx)
+    .first<{ audio_mp3: unknown }>();
+
+  const bytes = row ? toUint8Array(row.audio_mp3) : null;
+  if (!bytes || bytes.byteLength === 0) {
+    return c.json({ error: 'Segment audio not prepared yet.' }, 404);
+  }
+
+  return serveMp3WithRange(bytes, c.req.header('Range'));
 });
 
 app.onError((err, c) => {

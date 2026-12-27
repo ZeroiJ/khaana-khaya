@@ -215,4 +215,101 @@ export function validateCallDropSession(opts: {
   return { ok: true };
 }
 
+export function parseJsonSafely<T>(raw: string): T | null {
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const unfenced = withoutThink
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    const start = unfenced.indexOf('{');
+    const end = unfenced.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(unfenced.slice(start, end + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function normalizeForQuoteMatch(text: string): string {
+  return text
+    .replace(/[.,!?;:'"“”‘’।]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export function verifyQuotedHealthRaw(
+  quote: unknown,
+  transcripts: readonly string[],
+): string | null {
+  if (typeof quote !== 'string') return null;
+  const trimmed = quote.trim().replace(/^["'“”]+|["'“”]+$/g, '').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return null;
+
+  const normQuote = normalizeForQuoteMatch(trimmed);
+  if (normQuote.length < 4) return null;
+  const quoteWords = normQuote.split(' ').filter((w) => w.length >= 2);
+
+  for (const t of transcripts) {
+    if (!t) continue;
+    const normTranscript = normalizeForQuoteMatch(t);
+    if (normTranscript.includes(normQuote)) {
+      return trimmed;
+    }
+    if (quoteWords.length >= 3) {
+      const tWords = new Set(normTranscript.split(' '));
+      const matched = quoteWords.filter((w) => tWords.has(w)).length;
+      if (matched / quoteWords.length >= 0.8) {
+        return trimmed;
+      }
+    }
+  }
+  return null;
+}
+
+export function validateResolvePromiseInput(
+  raw: Record<string, unknown>,
+): { ok: true; index?: number; promise?: string } | { ok: false; error: string } {
+  if (typeof raw.index === 'number') {
+    if (!Number.isInteger(raw.index) || raw.index < 0) {
+      return { ok: false, error: 'index must be a non-negative integer.' };
+    }
+    return { ok: true, index: raw.index };
+  }
+  if (typeof raw.promise === 'string') {
+    const trimmed = raw.promise.trim();
+    if (!trimmed) return { ok: false, error: 'promise text cannot be empty.' };
+    return { ok: true, promise: trimmed };
+  }
+  return { ok: false, error: 'Provide either index or promise to resolve.' };
+}
+
+export function validateAddaGenerateInput(
+  raw: Record<string, unknown> | null,
+): { ok: true; targetLang: string } | { ok: false; error: string } {
+  const rawLang = raw?.targetLang;
+  if (rawLang === undefined || rawLang === null || rawLang === '') {
+    return { ok: true, targetLang: 'hi-IN' };
+  }
+  if (typeof rawLang !== 'string' || !isSupportedLanguageCode(rawLang.trim())) {
+    return { ok: false, error: 'Unsupported targetLang.' };
+  }
+  return { ok: true, targetLang: normalizeLanguageCode(rawLang.trim()) };
+}
+
+export function parseSegmentIndex(rawIdx: string, totalSegments: number): number | null {
+  if (!/^\d+$/.test(rawIdx)) return null;
+  const idx = Number(rawIdx);
+  if (!Number.isInteger(idx) || idx < 0 || idx >= totalSegments) return null;
+  return idx;
+}
+
 

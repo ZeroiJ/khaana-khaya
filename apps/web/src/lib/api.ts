@@ -1,3 +1,7 @@
+import type { CareStateSummary } from '@khaana/shared';
+
+export type CareState = CareStateSummary;
+
 export interface Member {
   id: string;
   circleId: string;
@@ -10,6 +14,24 @@ export interface Member {
   hasWhisper: boolean;
   whisperText: string | null;
   whisperUpdatedAt: number | null;
+  careState: CareStateSummary | null;
+}
+
+export interface AddaSegment {
+  idx: number;
+  speakerLabel: string;
+  memberName: string;
+  textEnglish: string;
+  textNative: string | null;
+  hasAudio: boolean;
+}
+
+export interface AddaEpisode {
+  id: string;
+  targetLang: string;
+  title: string;
+  createdAt: number;
+  segments: AddaSegment[];
 }
 
 export interface SavedDrop {
@@ -231,4 +253,63 @@ export async function submitSparkReply(
     params.filename,
     {},
   );
+}
+
+export async function refreshMemberRadar(
+  memberId: string,
+  passcode: string,
+): Promise<CareStateSummary> {
+  const data = await postJson<{ ok: boolean; careState: CareStateSummary }>(
+    `/api/members/${encodeURIComponent(memberId)}/radar/refresh`,
+    {},
+    passcode,
+  );
+  return data.careState;
+}
+
+export async function resolveMemberPromise(
+  memberId: string,
+  payload: { index?: number; promise?: string },
+  passcode: string,
+): Promise<CareStateSummary> {
+  const data = await postJson<{ ok: boolean; careState: CareStateSummary }>(
+    `/api/members/${encodeURIComponent(memberId)}/promises/resolve`,
+    payload,
+    passcode,
+  );
+  return data.careState;
+}
+
+export async function fetchLatestAdda(): Promise<AddaEpisode | null> {
+  const res = await fetch(apiUrl('/api/adda/latest'));
+  const data = await parseJson<{ episode: AddaEpisode | null }>(res);
+  return data.episode;
+}
+
+export async function generateAddaEpisode(
+  targetLang: string,
+  passcode: string,
+): Promise<AddaEpisode> {
+  const data = await postJson<{ ok: boolean; episode: AddaEpisode }>(
+    '/api/adda/generate',
+    { targetLang },
+    passcode,
+  );
+  return data.episode;
+}
+
+export async function prepareAddaSegment(
+  episodeId: string,
+  idx: number,
+  passcode: string,
+): Promise<{ ok: boolean; idx: number; textNative: string; cached: boolean }> {
+  return postJson(
+    `/api/adda/${encodeURIComponent(episodeId)}/segment/${idx}/prepare`,
+    {},
+    passcode,
+  );
+}
+
+export function addaSegmentAudioUrl(episodeId: string, idx: number): string {
+  return apiUrl(`/api/adda/${encodeURIComponent(episodeId)}/segment/${idx}/audio`);
 }

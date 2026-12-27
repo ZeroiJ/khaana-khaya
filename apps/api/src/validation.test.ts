@@ -5,13 +5,18 @@ import {
   isValidSparkToken,
   MAX_AUDIO_BYTES,
   parseByteRange,
+  parseJsonSafely,
+  parseSegmentIndex,
   type RateBucketEntry,
+  validateAddaGenerateInput,
   validateAudioUpload,
   validateCallDropSession,
   validateCallStartInput,
   validateMemberInput,
+  validateResolvePromiseInput,
   validateSourceLang,
   validateSparkCreateInput,
+  verifyQuotedHealthRaw,
 } from './lib/validation.ts';
 
 test('validateMemberInput enforces required fields and normalizes Odia', () => {
@@ -154,4 +159,52 @@ test('validateCallStartInput and validateCallDropSession enforce registered-call
     aboutMemberId: 'member-maa',
   });
   assert.equal(validActive.ok, true);
+});
+
+test('parseJsonSafely strips think tags and markdown code fences', () => {
+  const raw = '<think>reasoning here</think>\n```json\n{"healthQuoteRaw": null, "pendingPromises": ["Call Papa"]}\n```';
+  const parsed = parseJsonSafely<{ healthQuoteRaw: string | null; pendingPromises: string[] }>(raw);
+  assert.deepEqual(parsed, { healthQuoteRaw: null, pendingPromises: ['Call Papa'] });
+  assert.equal(parseJsonSafely('not json at all'), null);
+});
+
+test('verifyQuotedHealthRaw grounds verbatim quotes and rejects hallucinations', () => {
+  const transcripts = [
+    'गुडघ्यात थोडं दुखतंय मंगळवारपासून, पण औषध घेतलंय.',
+    'She mentioned mild backache after walking.',
+  ];
+
+  assert.equal(
+    verifyQuotedHealthRaw('गुडघ्यात थोडं दुखतंय मंगळवारपासून', transcripts),
+    'गुडघ्यात थोडं दुखतंय मंगळवारपासून',
+  );
+  assert.equal(
+    verifyQuotedHealthRaw('MILD BACKACHE AFTER WALKING', transcripts),
+    'MILD BACKACHE AFTER WALKING',
+  );
+  assert.equal(verifyQuotedHealthRaw('Needs immediate knee surgery', transcripts), null);
+  assert.equal(verifyQuotedHealthRaw('ok', transcripts), null);
+});
+
+test('validateResolvePromiseInput, validateAddaGenerateInput, and parseSegmentIndex enforce bounds', () => {
+  assert.deepEqual(validateResolvePromiseInput({ index: 0 }), { ok: true, index: 0 });
+  assert.deepEqual(validateResolvePromiseInput({ promise: ' Book tickets ' }), {
+    ok: true,
+    promise: 'Book tickets',
+  });
+  assert.equal(validateResolvePromiseInput({ index: -1 }).ok, false);
+  assert.equal(validateResolvePromiseInput({}).ok, false);
+
+  assert.deepEqual(validateAddaGenerateInput(null), { ok: true, targetLang: 'hi-IN' });
+  assert.deepEqual(validateAddaGenerateInput({ targetLang: 'or-IN' }), {
+    ok: true,
+    targetLang: 'od-IN',
+  });
+  assert.equal(validateAddaGenerateInput({ targetLang: 'xx-XX' }).ok, false);
+
+  assert.equal(parseSegmentIndex('0', 4), 0);
+  assert.equal(parseSegmentIndex('3', 4), 3);
+  assert.equal(parseSegmentIndex('4', 4), null);
+  assert.equal(parseSegmentIndex('-1', 4), null);
+  assert.equal(parseSegmentIndex('1a', 4), null);
 });

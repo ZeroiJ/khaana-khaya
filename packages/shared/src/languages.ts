@@ -59,3 +59,42 @@ export function daysSinceLastCall(
   }
   return Math.max(0, Math.floor((nowMs - lastCalledAt) / MS_PER_DAY));
 }
+
+export type UrgencyChoice = 'today' | 'this_week' | 'can_wait';
+
+export interface CareStateSummary {
+  quotedHealthRaw: string | null;
+  quotedHealthEnglish: string | null;
+  pendingPromises: string[];
+  emotionalTone: number | null;
+  urgencyChoice: UrgencyChoice | null;
+  callNowProb: number | null;
+  updatedAt: number;
+}
+
+const URGENCY_RANK: Record<string, number> = {
+  today: 3,
+  this_week: 2,
+  can_wait: 1,
+};
+
+export function sortMembersByUrgency<
+  T extends {
+    daysSinceLastCall?: number | null;
+    careState?: Pick<CareStateSummary, 'urgencyChoice' | 'callNowProb'> | null;
+  },
+>(members: readonly T[]): T[] {
+  return [...members].sort((a, b) => {
+    const rankA = a.careState?.urgencyChoice ? (URGENCY_RANK[a.careState.urgencyChoice] ?? 0) : 0;
+    const rankB = b.careState?.urgencyChoice ? (URGENCY_RANK[b.careState.urgencyChoice] ?? 0) : 0;
+    if (rankB !== rankA) return rankB - rankA;
+
+    const probA = a.careState?.callNowProb ?? -1;
+    const probB = b.careState?.callNowProb ?? -1;
+    if (probB !== probA) return probB - probA;
+
+    const daysA = a.daysSinceLastCall ?? -1;
+    const daysB = b.daysSinceLastCall ?? -1;
+    return daysB - daysA;
+  });
+}

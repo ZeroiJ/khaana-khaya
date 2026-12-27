@@ -1,5 +1,5 @@
-import { getLanguageCode, normalizeLanguageCode } from '@khaana/shared';
-import { MAX_WHISPER_MP3_BYTES } from './validation.ts';
+import { getLanguageCode, normalizeLanguageCode, type UrgencyChoice } from '@khaana/shared';
+import { MAX_WHISPER_MP3_BYTES, parseJsonSafely, verifyQuotedHealthRaw } from './validation.ts';
 
 const SARVAM_BASE = 'https://api.sarvam.ai';
 
@@ -168,11 +168,11 @@ function cleanChatText(raw: string): string {
     .trim();
 }
 
-async function callSarvamChat(
+async function callSarvamChatRaw(
   apiKey: string,
   systemPrompt: string,
   userPrompt: string,
-  opts: { maxTokens: number; temperature: number; maxChars: number; emptyError: string },
+  opts: { maxTokens: number; temperature: number; emptyError: string },
 ): Promise<string> {
   const res = await fetch(`${SARVAM_BASE}/v2/chat/completions`, {
     method: 'POST',
@@ -197,7 +197,21 @@ async function callSarvamChat(
   const data = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
-  const cleaned = cleanChatText(data.choices?.[0]?.message?.content ?? '');
+  const content = (data.choices?.[0]?.message?.content ?? '').trim();
+  if (!content) {
+    throw new Error(opts.emptyError);
+  }
+  return content;
+}
+
+async function callSarvamChat(
+  apiKey: string,
+  systemPrompt: string,
+  userPrompt: string,
+  opts: { maxTokens: number; temperature: number; maxChars: number; emptyError: string },
+): Promise<string> {
+  const raw = await callSarvamChatRaw(apiKey, systemPrompt, userPrompt, opts);
+  const cleaned = cleanChatText(raw);
   if (!cleaned) {
     throw new Error(opts.emptyError);
   }
@@ -292,4 +306,238 @@ export async function synthesizeWhisperMp3(
     throw new Error(`Whisper MP3 exceeded 500 KB cache limit (${bytes.byteLength} bytes).`);
   }
   return bytes;
+}
+
+export interface CareDropInput {
+  id: string;
+  kind: string;
+  rawTranscript: string;
+  cleanText: string;
+  englishCanonicalText: string;
+}
+
+export interface CareInsights {
+  healthQuoteRaw: string | null;
+  healthQuoteEnglish: string | null;
+  pendingPromises: string[];
+}
+
+export async function extractCareInsights(
+  apiKey: string,
+  opts: { memberName: string; relation: string; drops: CareDropInput[] },
+): Promise<CareInsights> {
+  const recent = opts.drops.slice(0, 6);
+  if (recent.length === 0) {
+    return { healthQuoteRaw: null, healthQuoteEnglish: null, pendingPromises: [] };
+  }
+
+  const formattedDrops = recent
+    .map(
+      (d, idx) =>
+        `${idx + 1}. [kind=${d.kind}] raw="${d.rawTranscript}" | clean="${d.cleanText}" | english="${d.englishCanonicalText}"`,
+    )
+    .join('\n');
+
+  try {
+    const raw = await callSarvamChatRaw(
+      apiKey,
+      'You extract care insights from family voice notes as STRICT JSON only (no markdown, no explanation). ' +
+        'Return exactly: {"healthQuoteRaw": string | null, "healthQuoteEnglish": string | null, "pendingPromises": string[]}. ' +
+        'Rules: (1) healthQuoteRaw MUST be copied verbatim from a raw or clean quote in the notes (never translated or paraphrased), or null if no health/pain/symptom cue exists; never diagnose. ' +
+        '(2) healthQuoteEnglish is the plain English translation of that quote, or null if healthQuoteRaw is null. ' +
+        '(3) pendingPromises is up to 3 concise unfulfilled action items (<=120 chars each); exclude any promise marked done in debrief notes.',
+      `Family member: ${opts.memberName} (${opts.relation})\nLatest notes (newest first):\n${formattedDrops}`,
+      { maxTokens: 320, temperature: 0.2, emptyError: 'Empty care insights response.' },
+    );
+
+    const parsed = parseJsonSafely<{
+      healthQuoteRaw?: unknown;
+      healthQuoteEnglish?: unknown;
+      pendingPromises?: unknown;
+    }>(raw);
+    if (!parsed) {
+      return { healthQuoteRaw: null, healthQuoteEnglish: null, pendingPromises: [] };
+    }
+
+    const transcripts = recent.flatMap((d) => [d.rawTranscript, d.cleanText]);
+    const healthQuoteRaw = verifyQuotedHealthRaw(parsed.healthQuoteRaw, transcripts);
+    const healthQuoteEnglish =
+      healthQuoteRaw && typeof parsed.healthQuoteEnglish === 'string' && parsed.healthQuoteEnglish.trim()
+        ? parsed.healthQuoteEnglish.trim().slice(0, 240)
+        : null;
+
+    const rawPromises = Array.isArray(parsed.pendingPromises) ? parsed.pendingPromises : [];
+    const seen = new Set<string>();
+    const pendingPromises: string[] = [];
+    for (const item of rawPromises) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim().slice(0, 120);
+      if (clean && !seen.has(clean.toLowerCase())) {
+        seen.add(clean.toLowerCase());
+        pendingPromises.push(clean);
+        if (pendingPromises.length >= 3) break;
+      }
+    }
+
+    return { healthQuoteRaw, healthQuoteEnglish, pendingPromises };
+  } catch (err) {
+    console.warn('extractCareInsights failed, using empty fallback:', err);
+    return { healthQuoteRaw: null, healthQuoteEnglish: null, pendingPromises: [] };
+  }
+}
+
+export interface CarePrismState {
+  member: { name: string; relation: string };
+  daysSinceLastCall: number | null;
+  noteCount: number;
+  recentNotesEnglish: string[];
+  hasHealthMention: boolean;
+  healthMentionEnglish: string | null;
+  pendingPromises: string[];
+}
+
+export interface CarePrismScores {
+  callNowProb: number;
+  urgencyChoice: UrgencyChoice;
+  emotionalTone: number;
+}
+
+export async function scoreCareRadarWithPrism(
+  apiKey: string,
+  state: CarePrismState,
+): Promise<CarePrismScores> {
+  const res = await fetch(`${SARVAM_BASE}/v2/systemone`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders(apiKey),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'sarvam-prism',
+      state: JSON.stringify(state),
+      questions: {
+        call_now: {
+          type: 'noul',
+          instructions:
+            'Should the user call this family member right now based on days since last call, health mentions, and pending promises?',
+        },
+        urgency: {
+          type: 'choice',
+          instructions: 'How urgent is calling this family member?',
+          criteria: {
+            today:
+              'Any health/pain mention, overdue promise, or long call gap makes calling today important.',
+            this_week:
+              'Pending promise or moderate gap calls for checking in within the next few days.',
+            can_wait: 'Recently called with no urgent health mentions or overdue promises.',
+          },
+        },
+        emotional_tone: {
+          type: 'score',
+          instructions: 'Rate the overall emotional tone of the recent family notes.',
+          criteria: ['distressed', 'worried', 'neutral', 'warm', 'joyful'],
+        },
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw new SarvamApiError('/v2/systemone', res.status, await res.text());
+  }
+
+  const data = (await res.json()) as {
+    answers?: {
+      call_now?: { noul?: number };
+      urgency?: { choice?: string };
+      emotional_tone?: { score?: number };
+    };
+  };
+
+  const noul = data.answers?.call_now?.noul;
+  const callNowProb =
+    typeof noul === 'number' && Number.isFinite(noul)
+      ? Math.round(Math.max(0, Math.min(1, noul)) * 100) / 100
+      : 0.5;
+
+  const rawUrgency = data.answers?.urgency?.choice;
+  const urgencyChoice: UrgencyChoice =
+    rawUrgency === 'today' || rawUrgency === 'this_week' || rawUrgency === 'can_wait'
+      ? rawUrgency
+      : 'this_week';
+
+  const rawTone = data.answers?.emotional_tone?.score;
+  const emotionalTone =
+    typeof rawTone === 'number' && Number.isFinite(rawTone)
+      ? Math.round(Math.max(0, Math.min(4, rawTone)) * 10) / 10
+      : 2;
+
+  return { callNowProb, urgencyChoice, emotionalTone };
+}
+
+export interface AddaSegmentDraft {
+  speakerLabel: string;
+  memberName: string;
+  textEnglish: string;
+}
+
+export async function generateAddaEpisodeScript(
+  apiKey: string,
+  notes: Array<{ memberName: string; relation: string; englishCanonicalText: string; kind: string }>,
+): Promise<{ title: string; segments: AddaSegmentDraft[] }> {
+  const formatted = notes
+    .slice(0, 12)
+    .map(
+      (n, idx) =>
+        `${idx + 1}. ${n.memberName} (${n.relation}, ${n.kind}): ${n.englishCanonicalText}`,
+    )
+    .join('\n');
+
+  const raw = await callSarvamChatRaw(
+    apiKey,
+    'You write a warm weekly family audio digest ("Sunday Adda") as STRICT JSON only (no markdown). ' +
+      'Output: {"title": string, "segments": [{"speakerLabel": string, "memberName": string, "textEnglish": string}]}. ' +
+      'Create 3 or 4 short radio-host spoken segments in plain conversational English (NO markdown, NO emojis). ' +
+      'Every textEnglish MUST be <= 420 characters.',
+    `Recent family circle updates:\n${formatted}`,
+    { maxTokens: 600, temperature: 0.5, emptyError: 'Sarvam 105B returned an empty Adda script.' },
+  );
+
+  const parsed = parseJsonSafely<{
+    title?: unknown;
+    segments?: Array<{
+      speakerLabel?: unknown;
+      memberName?: unknown;
+      textEnglish?: unknown;
+    }>;
+  }>(raw);
+
+  const rawSegments = Array.isArray(parsed?.segments) ? parsed.segments : [];
+  const segments: AddaSegmentDraft[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || typeof seg.textEnglish !== 'string') continue;
+    const textEnglish = cleanChatText(seg.textEnglish).slice(0, 420);
+    if (!textEnglish) continue;
+    segments.push({
+      speakerLabel:
+        typeof seg.speakerLabel === 'string' && seg.speakerLabel.trim()
+          ? cleanChatText(seg.speakerLabel).slice(0, 40)
+          : 'Sunday Adda',
+      memberName:
+        typeof seg.memberName === 'string' && seg.memberName.trim()
+          ? cleanChatText(seg.memberName).slice(0, 40)
+          : 'Family',
+      textEnglish,
+    });
+    if (segments.length >= 4) break;
+  }
+
+  if (segments.length === 0) {
+    throw new Error('Could not parse Sunday Adda episode segments. Please try again.');
+  }
+
+  const title =
+    typeof parsed?.title === 'string' && parsed.title.trim()
+      ? cleanChatText(parsed.title).slice(0, 80)
+      : 'Sunday Family Adda';
+
+  return { title, segments };
 }

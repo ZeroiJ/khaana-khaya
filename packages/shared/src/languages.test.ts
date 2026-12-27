@@ -5,6 +5,7 @@ import {
   getLanguageCode,
   isSupportedLanguageCode,
   SARVAM_LANGUAGES,
+  sortMembersByUrgency,
 } from './languages.ts';
 
 test('SARVAM_LANGUAGES contains all 11 supported languages', () => {
@@ -37,4 +38,20 @@ test('daysSinceLastCall calculates whole elapsed days safely', () => {
   assert.equal(daysSinceLastCall(now - 30 * 60 * 1000, now), 0);
   assert.equal(daysSinceLastCall(now - 5 * day - 1000, now), 5);
   assert.equal(daysSinceLastCall(now + 10_000, now), 0);
+});
+
+test('sortMembersByUrgency ranks today > this_week > can_wait > unscored with tie-breakers', () => {
+  const input = [
+    { id: 'unscored', daysSinceLastCall: 10, careState: null },
+    { id: 'wait', daysSinceLastCall: 1, careState: { urgencyChoice: 'can_wait' as const, callNowProb: 0.2 } },
+    { id: 'week', daysSinceLastCall: 4, careState: { urgencyChoice: 'this_week' as const, callNowProb: 0.7 } },
+    { id: 'today-low', daysSinceLastCall: 8, careState: { urgencyChoice: 'today' as const, callNowProb: 0.68 } },
+    { id: 'today-high', daysSinceLastCall: 6, careState: { urgencyChoice: 'today' as const, callNowProb: 0.91 } },
+  ];
+
+  const sorted = sortMembersByUrgency(input);
+  assert.deepEqual(
+    sorted.map((m) => m.id),
+    ['today-high', 'today-low', 'week', 'wait', 'unscored'],
+  );
 });
