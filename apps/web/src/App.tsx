@@ -36,6 +36,7 @@ import {
   seedDemoFamily,
   type SparkGroup,
   startCallSession,
+  updateMember,
   uploadDrop,
   whisperAudioUrl,
 } from './lib/api';
@@ -120,6 +121,12 @@ function HomeApp() {
   const [newPhone, setNewPhone] = useState('');
   const [newLang, setNewLang] = useState('hi-IN');
   const [addingMember, setAddingMember] = useState(false);
+  const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editRelation, setEditRelation] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editLang, setEditLang] = useState('hi-IN');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [deletingMemberId, setDeletingMemberId] = useState<string | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
 
@@ -299,6 +306,7 @@ function HomeApp() {
 
   function selectMember(id: string) {
     setSelectedId(id);
+    setEditingMemberId(null);
     setLastDrop(null);
     setActionError(null);
     setPostCallNotice(null);
@@ -360,6 +368,14 @@ function HomeApp() {
   }
 
   function handleUseDemoCircle() {
+    if (
+      circleKey &&
+      !window.confirm(
+        'Switch back to Demo Circle? Make sure you have saved your Creator Key first so you can sign back in later.',
+      )
+    ) {
+      return;
+    }
     localStorage.removeItem(CIRCLE_KEY_STORAGE_KEY);
     setCircleKey('');
     setFreshCreatorKey(null);
@@ -425,6 +441,55 @@ function HomeApp() {
     }
   }
 
+  function startEditMember(member: Member) {
+    if (editingMemberId === member.id) {
+      setEditingMemberId(null);
+      return;
+    }
+    setActionError(null);
+    setEditName(member.name);
+    setEditRelation(member.relation);
+    setEditPhone(member.phoneNumber);
+    setEditLang(member.preferredLanguage);
+    setEditingMemberId(member.id);
+  }
+
+  async function handleSaveEditMember(e: FormEvent, member: Member) {
+    e.preventDefault();
+    if (savingEdit) return;
+    setActionError(null);
+    setSavingEdit(true);
+    const langChanged = editLang !== member.preferredLanguage;
+    try {
+      const updated = await updateMember(
+        member.id,
+        {
+          name: editName,
+          relation: editRelation,
+          phoneNumber: editPhone,
+          preferredLanguage: editLang,
+        },
+        auth,
+      );
+      setMembers((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setEditingMemberId(null);
+      if (langChanged && updated.hasWhisper) {
+        window.setTimeout(() => {
+          void fetchMembers(auth)
+            .then((data) => {
+              setMembers(data.members);
+              setAudioVersion(Date.now());
+            })
+            .catch(() => {});
+        }, 2500);
+      }
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   async function handleDeleteMember(member: Member) {
     if (deletingMemberId) return;
     if (
@@ -440,6 +505,9 @@ function HomeApp() {
     try {
       await deleteMember(member.id, auth);
       clearCallBuffer(member.id);
+      if (editingMemberId === member.id) {
+        setEditingMemberId(null);
+      }
       if (activeCall?.session.memberId === member.id) {
         setActiveCall(null);
         setWhisperScreenOpen(false);
@@ -600,7 +668,7 @@ function HomeApp() {
     const audioEl = whisperAudioRef.current;
     if (!audioEl) return;
     try {
-      if (audioEl.ended) audioEl.currentTime = 0;
+      if (audioEl.ended && audioEl.readyState >= 1) audioEl.currentTime = 0;
       await audioEl.play();
     } catch {
       setActionError('Tap the audio play button below if Safari paused autoplay.');
@@ -618,7 +686,7 @@ function HomeApp() {
 
     if (hasCachedAudio && whisperAudioRef.current) {
       const el = whisperAudioRef.current;
-      el.currentTime = 0;
+      if (el.readyState >= 1) el.currentTime = 0;
       void el.play().catch(() => {});
       setWhisperScreenOpen(true);
 
@@ -1308,16 +1376,90 @@ function HomeApp() {
                       <span className="rounded-full bg-[#FAF6EE] px-3 py-1 text-xs font-medium text-[#6B5E4C]">
                         {formatDaysLabel(selectedMember.daysSinceLastCall)}
                       </span>
-                      <button
-                        type="button"
-                        disabled={deletingMemberId === selectedMember.id}
-                        onClick={() => void handleDeleteMember(selectedMember)}
-                        className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-2.5 py-1 text-[11px] font-medium text-[#9B291B] disabled:opacity-50"
-                      >
-                        {deletingMemberId === selectedMember.id ? 'Deleting...' : 'Delete Contact'}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => startEditMember(selectedMember)}
+                          className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1 text-[11px] font-medium text-[#4A3F32]"
+                        >
+                          {editingMemberId === selectedMember.id ? 'Cancel Edit' : 'Edit'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingMemberId === selectedMember.id}
+                          onClick={() => void handleDeleteMember(selectedMember)}
+                          className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-2.5 py-1 text-[11px] font-medium text-[#9B291B] disabled:opacity-50"
+                        >
+                          {deletingMemberId === selectedMember.id ? 'Deleting...' : 'Delete Contact'}
+                        </button>
+                      </div>
                     </div>
                   </div>
+
+                  {editingMemberId === selectedMember.id && (
+                    <form
+                      onSubmit={(e) => void handleSaveEditMember(e, selectedMember)}
+                      className="space-y-2.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
+                    >
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          required
+                          aria-label="Edit contact name"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          placeholder="Name"
+                          className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                        />
+                        <input
+                          required
+                          aria-label="Edit contact relation"
+                          value={editRelation}
+                          onChange={(e) => setEditRelation(e.target.value)}
+                          placeholder="Relation"
+                          className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          required
+                          aria-label="Edit contact phone"
+                          type="tel"
+                          value={editPhone}
+                          onChange={(e) => setEditPhone(e.target.value)}
+                          placeholder="+91 98..."
+                          className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                        />
+                        <select
+                          aria-label="Edit contact language"
+                          value={editLang}
+                          onChange={(e) => setEditLang(e.target.value)}
+                          className="rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-sm outline-none focus:border-[#B85D19]"
+                        >
+                          {SARVAM_LANGUAGES.map((l) => (
+                            <option key={l.code} value={l.code}>
+                              {l.label} ({l.nativeName})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingMemberId(null)}
+                          className="flex-1 rounded-xl border border-[#E8DEC8] bg-white px-3 py-2 text-xs font-medium text-[#4A3F32]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={savingEdit}
+                          className="flex-1 rounded-xl bg-[#B85D19] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                        >
+                          {savingEdit ? 'Saving...' : 'Save Changes'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
                   {cuesFull && (
                     <div className="rounded-xl border border-[#D9822B]/40 bg-[#FFF8EE] p-3 text-xs text-[#8E430D]">

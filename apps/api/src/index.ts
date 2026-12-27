@@ -16,6 +16,7 @@ import {
   generateSparkQuestion,
   generateWhisperScript,
   matchCoveredCues,
+  SarvamApiError,
   scoreCareRadarWithPrism,
   synthesizeWhisperMp3,
   translateText,
@@ -118,7 +119,11 @@ interface GroupMemberRow {
 const mutationBuckets = new Map<string, RateBucketEntry>();
 const sparkReadBuckets = new Map<string, RateBucketEntry>();
 const sparkReplyBuckets = new Map<string, RateBucketEntry>();
+const guestAddaPrepareBuckets = new Map<string, RateBucketEntry>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_CALL_CAPTURE_CHUNKS = 6;
+const MAX_GROUP_STORIES_PER_DAY = 25;
+const MAX_ADDA_EPISODES_PER_CIRCLE = 5;
 
 function isAllowedOrigin(origin: string, allowedList?: string): boolean {
   if (!origin) return true;
@@ -204,11 +209,24 @@ const guardMutation: MiddlewareHandler<{ Bindings: Env; Variables: AppVars }> = 
 
 async function ensureStarterMembers(db: D1Database, circleId: string): Promise<void> {
   if (circleId !== 'default') return;
+  const seeded = await db
+    .prepare("SELECT id FROM circles WHERE id = 'default' LIMIT 1")
+    .first<{ id: string }>();
+  if (seeded) return;
+
   const existing = await db
     .prepare('SELECT id FROM members WHERE circle_id = ? LIMIT 1')
     .bind('default')
     .first<{ id: string }>();
-  if (existing) return;
+  if (existing) {
+    await db
+      .prepare(
+        "INSERT OR IGNORE INTO circles (id, owner_name, token_hash, created_at) VALUES ('default', 'Demo Circle', 'default-circle-seed', ?)",
+      )
+      .bind(Date.now())
+      .run();
+    return;
+  }
 
   const now = Date.now();
   const dayMs = 86_400_000;
@@ -239,15 +257,20 @@ async function ensureStarterMembers(db: D1Database, circleId: string): Promise<v
     },
   ];
 
-  await db.batch(
-    starters.map((s) =>
+  await db.batch([
+    db
+      .prepare(
+        "INSERT OR IGNORE INTO circles (id, owner_name, token_hash, created_at) VALUES ('default', 'Demo Circle', 'default-circle-seed', ?)",
+      )
+      .bind(now),
+    ...starters.map((s) =>
       db
         .prepare(
           'INSERT OR IGNORE INTO members (id, circle_id, name, relation, phone_number, preferred_language, last_called_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .bind(s.id, 'default', s.name, s.relation, s.phone, s.lang, s.lastCalledAt, now),
     ),
-  );
+  ]);
 }
 
 async function ensureCircleGroups(db: D1Database, circleId: string): Promise<SparkGroupRow[]> {
@@ -404,7 +427,10 @@ async function refreshWhisperForMember(
     .bind(member.id)
     .all<{ clean_text: string; english_canonical_text: string }>();
 
-  if (drops.length === 0) return null;
+  if (drops.length === 0) {
+    await db.prepare('DELETE FROM whispers WHERE member_id = ?').bind(member.id).run();
+    return null;
+  }
 
   const englishScript = await generateWhisperScript(apiKey, {
     relation: member.relation,
@@ -460,7 +486,10 @@ async function refreshRadarForMember(
       english_canonical_text: string;
     }>();
 
-  if (drops.length === 0) return null;
+  if (drops.length === 0) {
+    await db.prepare('DELETE FROM care_states WHERE member_id = ?').bind(member.id).run();
+    return null;
+  }
 
   const mappedDrops = drops.map((d) => ({
     id: d.id,
@@ -738,7 +767,7 @@ app.use(
   '/api/*',
   cors({
     origin: (origin, c) => (isAllowedOrigin(origin, c.env.ALLOWED_ORIGINS) ? origin : undefined),
-    allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+    allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'X-App-Passcode', 'X-Circle-Key'],
     exposeHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges'],
     maxAge: 86400,
@@ -824,11 +853,7 @@ app.post('/api/auth/login', mutationRateLimit, async (c) => {
   });
 });
 
-app.get('/api/members', guardRead, async (c) => {
-  const circleId = c.get('circleId');
-  await ensureStarterMembers(c.env.DB, circleId);
-  const { results } = await c.env.DB.prepare(
-    `SELECT
+const MEMBER_JOIN_SELECT = `SELECT
        m.id, m.circle_id, m.name, m.relation, m.phone_number, m.preferred_language,
        m.last_called_at, m.created_at,
        w.whisper_text,
@@ -838,7 +863,13 @@ app.get('/api/members', guardRead, async (c) => {
        cs.emotional_tone, cs.urgency_choice, cs.call_now_prob, cs.updated_at AS care_updated_at
      FROM members m
      LEFT JOIN whispers w ON w.member_id = m.id
-     LEFT JOIN care_states cs ON cs.member_id = m.id
+     LEFT JOIN care_states cs ON cs.member_id = m.id`;
+
+app.get('/api/members', guardRead, async (c) => {
+  const circleId = c.get('circleId');
+  await ensureStarterMembers(c.env.DB, circleId);
+  const { results } = await c.env.DB.prepare(
+    `${MEMBER_JOIN_SELECT}
      WHERE m.circle_id = ?
      ORDER BY m.created_at ASC`,
   )
@@ -906,6 +937,66 @@ app.post('/api/members', guardMutation, async (c) => {
   );
 });
 
+app.patch('/api/members/:id', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const id = c.req.param('id');
+
+  const existing = await c.env.DB.prepare(
+    'SELECT id, preferred_language, last_called_at FROM members WHERE id = ? AND circle_id = ?',
+  )
+    .bind(id, circleId)
+    .first<{ id: string; preferred_language: string; last_called_at: number | null }>();
+  if (!existing) return c.json({ error: 'Member not found.' }, 404);
+
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return c.json({ error: 'Invalid JSON body.' }, 400);
+
+  const parsed = validateMemberInput(body);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+
+  await c.env.DB.prepare(
+    'UPDATE members SET name = ?, relation = ?, phone_number = ?, preferred_language = ? WHERE id = ? AND circle_id = ?',
+  )
+    .bind(
+      parsed.data.name,
+      parsed.data.relation,
+      parsed.data.phoneNumber,
+      parsed.data.preferredLanguage,
+      id,
+      circleId,
+    )
+    .run();
+
+  if (parsed.data.preferredLanguage !== existing.preferred_language) {
+    const hasDrop = await c.env.DB.prepare(
+      'SELECT 1 AS has_drop FROM voice_drops WHERE about_member_id = ? AND group_id IS NULL LIMIT 1',
+    )
+      .bind(id)
+      .first<{ has_drop: number }>();
+
+    if (hasDrop) {
+      scheduleMemberRefresh(
+        c,
+        {
+          id,
+          name: parsed.data.name,
+          relation: parsed.data.relation,
+          preferred_language: parsed.data.preferredLanguage,
+          last_called_at: existing.last_called_at,
+        },
+        { whisper: true, radar: false },
+      );
+    }
+  }
+
+  const updatedRow = await c.env.DB.prepare(`${MEMBER_JOIN_SELECT} WHERE m.id = ? AND m.circle_id = ?`)
+    .bind(id, circleId)
+    .first<MemberRow>();
+  if (!updatedRow) return c.json({ error: 'Member not found.' }, 404);
+
+  return c.json({ ok: true, member: serializeMember(updatedRow) });
+});
+
 app.delete('/api/members/:id', guardMutation, async (c) => {
   const circleId = c.get('circleId');
   const id = c.req.param('id');
@@ -920,14 +1011,25 @@ app.delete('/api/members/:id', guardMutation, async (c) => {
     return c.json({ error: 'Member not found.' }, 404);
   }
 
-  await c.env.DB.batch([
+  const statements: D1PreparedStatement[] = [
     c.env.DB.prepare('DELETE FROM voice_drops WHERE about_member_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM whispers WHERE member_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM care_states WHERE member_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM call_sessions WHERE member_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM sparks WHERE member_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM members WHERE id = ? AND circle_id = ?').bind(id, circleId),
-  ]);
+  ];
+
+  // Record that default circle was initialized so deleting all demo members keeps 0/5 until Load Demo.
+  if (circleId === 'default') {
+    statements.push(
+      c.env.DB.prepare(
+        "INSERT OR IGNORE INTO circles (id, owner_name, token_hash, created_at) VALUES ('default', 'Demo Circle', 'default-circle-seed', ?)",
+      ).bind(Date.now()),
+    );
+  }
+
+  await c.env.DB.batch(statements);
 
   return c.json({ ok: true, deletedMemberId: id });
 });
@@ -1489,7 +1591,7 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
   if (!sessionId) return c.json({ error: 'Invalid session ID.' }, 400);
 
   const session = await c.env.DB.prepare(
-    `SELECT cs.id, cs.member_id, cs.status, cs.started_at, m.name, m.relation, m.preferred_language
+    `SELECT cs.id, cs.member_id, cs.status, cs.started_at, cs.ended_at, m.name, m.relation, m.preferred_language
      FROM call_sessions cs
      JOIN members m ON m.id = cs.member_id
      WHERE cs.id = ? AND m.circle_id = ?`,
@@ -1500,12 +1602,25 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
       member_id: string;
       status: string;
       started_at: number;
+      ended_at: number | null;
       name: string;
       relation: string;
       preferred_language: string;
     }>();
 
   if (!session) return c.json({ error: 'Call session not found.' }, 404);
+
+  if (session.status === 'ended') {
+    return c.json({
+      ok: true,
+      alreadyEnded: true,
+      memberId: session.member_id,
+      lastCalledAt: session.ended_at ?? Date.now(),
+      clearedCueIds: [],
+      clearedCount: 0,
+      cueLimitBlocked: false,
+    });
+  }
 
   const contentType = (c.req.header('Content-Type') ?? '').toLowerCase();
   let audioFile: Blob | null = null;
@@ -1658,18 +1773,42 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
 
   if (draftDrop) {
     const remainingRow = await c.env.DB.prepare(
-      'SELECT COUNT(*) AS cnt FROM voice_drops WHERE about_member_id = ? AND group_id IS NULL',
+      `SELECT COUNT(*) AS cnt
+       FROM voice_drops
+       WHERE about_member_id = ? AND group_id IS NULL
+         AND NOT (kind = 'call_capture' AND created_at >= ?)`,
     )
-      .bind(session.member_id)
+      .bind(session.member_id, session.started_at)
       .first<{ cnt: number }>();
 
     if ((remainingRow?.cnt ?? 0) < MAX_CUES_PER_MEMBER) {
       await insertVoiceDrop(c.env.DB, draftDrop);
       savedDrop = draftDrop;
+      if (capturedDrops.length > 0) {
+        await c.env.DB.prepare(
+          `DELETE FROM voice_drops
+           WHERE about_member_id = ? AND group_id IS NULL AND kind = 'call_capture' AND created_at >= ?`,
+        )
+          .bind(session.member_id, session.started_at)
+          .run();
+      }
     } else {
       cueLimitBlocked = true;
     }
   }
+
+  // Keep total voice cues strictly bounded at MAX_CUES_PER_MEMBER even after multi-chunk call capture.
+  await c.env.DB.prepare(
+    `DELETE FROM voice_drops
+     WHERE id IN (
+       SELECT id FROM voice_drops
+       WHERE about_member_id = ? AND group_id IS NULL
+       ORDER BY created_at DESC
+       LIMIT 50 OFFSET ?
+     )`,
+  )
+    .bind(session.member_id, MAX_CUES_PER_MEMBER)
+    .run();
 
   if (savedDrop || capturedDrops.length > 0 || clearedCueIds.length > 0) {
     scheduleMemberRefresh(c, {
@@ -1922,14 +2061,24 @@ app.post('/api/sparks/:token/reply', rateLimitByIp(sparkReplyBuckets, 5), async 
     return c.json({ error: 'This Chai Spark has already been answered.' }, 409);
   }
 
-  await insertVoiceDrop(c.env.DB, {
-    id: dropId,
-    authorId: spark.member_id,
-    aboutMemberId: spark.member_id,
-    ...dropData,
-    kind: 'chai_spark',
-    createdAt,
-  });
+  try {
+    await insertVoiceDrop(c.env.DB, {
+      id: dropId,
+      authorId: spark.member_id,
+      aboutMemberId: spark.member_id,
+      ...dropData,
+      kind: 'chai_spark',
+      createdAt,
+    });
+  } catch (err) {
+    await c.env.DB.prepare(
+      "UPDATE sparks SET status = 'pending', reply_drop_id = NULL WHERE id = ?",
+    )
+      .bind(spark.id)
+      .run()
+      .catch(() => {});
+    throw err;
+  }
 
   scheduleMemberRefresh(c, {
     id: spark.member_id,
@@ -2140,9 +2289,7 @@ app.get('/api/join/:token', rateLimitByIp(sparkReadBuckets, 60), async (c) => {
     .bind(group.id)
     .all<GroupMemberRow>();
 
-  const latestEpisode =
-    (await loadAddaEpisode(c.env.DB, group.circle_id, group.id)) ??
-    (await loadAddaEpisode(c.env.DB, group.circle_id, null));
+  const latestEpisode = await loadAddaEpisode(c.env.DB, group.circle_id, group.id);
 
   return c.json({
     groupId: group.id,
@@ -2234,6 +2381,19 @@ app.post('/api/join/:token/story', rateLimitByIp(sparkReplyBuckets, 5), async (c
     .first<{ id: string; preferred_language: string }>();
   if (!guest) return c.json({ error: 'Guest member not found in this group.' }, 403);
 
+  const dayAgo = Date.now() - 86_400_000;
+  const groupStoryCountRow = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM voice_drops WHERE group_id = ? AND created_at > ?',
+  )
+    .bind(group.id, dayAgo)
+    .first<{ cnt: number }>();
+  if ((groupStoryCountRow?.cnt ?? 0) >= MAX_GROUP_STORIES_PER_DAY) {
+    return c.json(
+      { error: `Daily group story limit (${MAX_GROUP_STORIES_PER_DAY}/24h) reached. Try again later.` },
+      429,
+    );
+  }
+
   const dropData = await transcribeAndTranslateClip(
     c.env.SARVAM_API_KEY,
     audioCheck.file,
@@ -2272,28 +2432,32 @@ app.post('/api/join/:token/story', rateLimitByIp(sparkReplyBuckets, 5), async (c
   );
 });
 
-app.post('/api/join/:token/adda/:episodeId/:idx/prepare', rateLimitByIp(sparkReadBuckets, 30), async (c) => {
-  const token = c.req.param('token');
-  const episodeId = c.req.param('episodeId').trim();
-  const rawIdx = c.req.param('idx').trim();
-  if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
+app.post(
+  '/api/join/:token/adda/:episodeId/:idx/prepare',
+  rateLimitByIp(guestAddaPrepareBuckets, 10),
+  async (c) => {
+    const token = c.req.param('token');
+    const episodeId = c.req.param('episodeId').trim();
+    const rawIdx = c.req.param('idx').trim();
+    if (!isValidSparkToken(token)) return c.json({ error: 'Invite link not found.' }, 404);
 
-  const group = await c.env.DB.prepare('SELECT id, circle_id FROM spark_groups WHERE join_token = ?')
-    .bind(token)
-    .first<{ id: string; circle_id: string }>();
-  if (!group) return c.json({ error: 'Invite link not found.' }, 404);
+    const group = await c.env.DB.prepare('SELECT id, circle_id FROM spark_groups WHERE join_token = ?')
+      .bind(token)
+      .first<{ id: string; circle_id: string }>();
+    if (!group) return c.json({ error: 'Invite link not found.' }, 404);
 
-  const episode = await c.env.DB.prepare(
-    'SELECT id, target_lang, segments_json FROM adda_episodes WHERE id = ? AND circle_id = ? AND (group_id = ? OR group_id IS NULL)',
-  )
-    .bind(episodeId, group.circle_id, group.id)
-    .first<{ id: string; target_lang: string; segments_json: string }>();
-  if (!episode) return c.json({ error: 'Adda episode not found.' }, 404);
+    const episode = await c.env.DB.prepare(
+      'SELECT id, target_lang, segments_json FROM adda_episodes WHERE id = ? AND circle_id = ? AND group_id = ?',
+    )
+      .bind(episodeId, group.circle_id, group.id)
+      .first<{ id: string; target_lang: string; segments_json: string }>();
+    if (!episode) return c.json({ error: 'Adda episode not found.' }, 404);
 
-  const res = await prepareAddaSegmentForEpisode(c.env.DB, c.env.SARVAM_API_KEY, episode, rawIdx);
-  if (!res.ok) return c.json({ error: res.error }, res.status);
-  return c.json(res);
-});
+    const res = await prepareAddaSegmentForEpisode(c.env.DB, c.env.SARVAM_API_KEY, episode, rawIdx);
+    if (!res.ok) return c.json({ error: res.error }, res.status);
+    return c.json(res);
+  },
+);
 
 app.get('/api/join/:token/adda/audio/:episodeId/:idx', rateLimitByIp(sparkReadBuckets, 60), async (c) => {
   const token = c.req.param('token');
@@ -2311,7 +2475,7 @@ app.get('/api/join/:token/adda/audio/:episodeId/:idx', rateLimitByIp(sparkReadBu
     `SELECT seg.audio_mp3
      FROM adda_segments seg
      JOIN adda_episodes ep ON ep.id = seg.episode_id
-     WHERE seg.episode_id = ? AND seg.idx = ? AND ep.circle_id = ? AND (ep.group_id = ? OR ep.group_id IS NULL)`,
+     WHERE seg.episode_id = ? AND seg.idx = ? AND ep.circle_id = ? AND ep.group_id = ?`,
   )
     .bind(episodeId, Number(rawIdx), group.circle_id, group.id)
     .first<{ audio_mp3: unknown }>();
@@ -2406,6 +2570,23 @@ app.post('/api/adda/generate', guardMutation, async (c) => {
     )
     .run();
 
+  const { results: staleEpisodes } = await c.env.DB.prepare(
+    'SELECT id FROM adda_episodes WHERE circle_id = ? ORDER BY created_at DESC LIMIT 50 OFFSET ?',
+  )
+    .bind(circleId, MAX_ADDA_EPISODES_PER_CIRCLE)
+    .all<{ id: string }>();
+
+  if (staleEpisodes.length > 0) {
+    await c.env.DB.batch([
+      ...staleEpisodes.map((ep) =>
+        c.env.DB.prepare('DELETE FROM adda_segments WHERE episode_id = ?').bind(ep.id),
+      ),
+      ...staleEpisodes.map((ep) =>
+        c.env.DB.prepare('DELETE FROM adda_episodes WHERE id = ?').bind(ep.id),
+      ),
+    ]);
+  }
+
   return c.json(
     {
       ok: true,
@@ -2471,7 +2652,10 @@ app.get('/api/adda/:episodeId/segment/:idx/audio', guardRead, async (c) => {
 
 app.onError((err, c) => {
   console.error('API error:', err);
-  return c.json({ error: err.message || 'Internal server error' }, 500);
+  if (err instanceof SarvamApiError) {
+    return c.json({ error: err.message }, 502);
+  }
+  return c.json({ error: 'Internal server error. Please try again.' }, 500);
 });
 
 export default app;

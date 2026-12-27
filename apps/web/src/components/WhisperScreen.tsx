@@ -2,45 +2,6 @@ import { type RefObject, useEffect, useMemo, useState } from 'react';
 import type { AuthCredentials, CallSession, EndCallResult, Member, SavedDrop } from '../lib/api';
 import { CallSessionBar } from './CallSessionBar';
 
-const AUDIO_NODES = new WeakMap<
-  HTMLAudioElement,
-  { ctx: AudioContext; analyser: AnalyserNode }
->();
-
-function getOrAttachAnalyser(
-  el: HTMLAudioElement,
-): { ctx: AudioContext; analyser: AnalyserNode } | null {
-  const existing = AUDIO_NODES.get(el);
-  if (existing) {
-    if (existing.ctx.state === 'suspended') {
-      void existing.ctx.resume().catch(() => {});
-    }
-    return existing;
-  }
-
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) return null;
-
-  try {
-    const ctx = new AudioCtx();
-    const source = ctx.createMediaElementSource(el);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 64;
-    source.connect(analyser);
-    analyser.connect(ctx.destination);
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
-    }
-    const entry = { ctx, analyser };
-    AUDIO_NODES.set(el, entry);
-    return entry;
-  } catch {
-    return null;
-  }
-}
-
 interface WhisperScreenProps {
   member: Member;
   session: CallSession | null;
@@ -87,9 +48,6 @@ export function WhisperScreen({
     let active = true;
     const startedAt = Date.now();
     const estimatedMs = Math.max(6000, words.length * 420);
-    const freqData = new Uint8Array(32);
-
-    const attached = getOrAttachAnalyser(el);
 
     const onEnded = () => {
       if (!active) return;
@@ -121,15 +79,7 @@ export function WhisperScreen({
         setWordProgress(Math.min(0.96, (Date.now() - startedAt) / estimatedMs));
       }
 
-      if (attached && !el.paused) {
-        attached.analyser.getByteFrequencyData(freqData);
-        let sum = 0;
-        for (let i = 0; i < freqData.length; i++) sum += freqData[i];
-        const norm = sum / (freqData.length * 255);
-        const breath =
-          1 + Math.max(norm * 0.24, 0.04 * (0.5 + 0.5 * Math.sin(Date.now() / 320)));
-        setPulseScale(Number(breath.toFixed(3)));
-      } else if (!el.paused) {
+      if (!el.paused) {
         const breath = 1 + 0.07 * (0.5 + 0.5 * Math.sin(Date.now() / 360));
         setPulseScale(Number(breath.toFixed(3)));
       } else {
@@ -160,8 +110,7 @@ export function WhisperScreen({
     if (!el) return;
     setTapToPlay(false);
     setWordProgress(0);
-    el.currentTime = 0;
-    getOrAttachAnalyser(el);
+    if (el.readyState >= 1) el.currentTime = 0;
     void el.play().catch(() => setTapToPlay(true));
     setStage('listening');
   }
@@ -170,7 +119,6 @@ export function WhisperScreen({
     const el = audioRef.current;
     if (!el) return;
     setTapToPlay(false);
-    getOrAttachAnalyser(el);
     void el.play().catch(() => setTapToPlay(true));
   }
 

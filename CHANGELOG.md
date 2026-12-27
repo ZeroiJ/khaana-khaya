@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.2] - 2026-12-27 (Edit Contact + DeepSeek Audit Fixes + PR #2 Polish Merge)
+
+### Added & Changed
+- **Edit Contact (`PATCH /api/members/:id`, `apps/web/src/lib/api.ts`, `apps/web/src/App.tsx`):**
+  - Enabled `PATCH` in Worker CORS preflight and added `PATCH /api/members/:id` (`guardMutation`) validating via `validateMemberInput`, updating contact details, and scheduling whisper re-synthesis when `preferredLanguage` changes with saved drops.
+  - Added inline **Edit** form next to **Delete Contact** in the Contacts tab and added Creator Key confirmation before switching back to Demo Circle (`handleUseDemoCircle`).
+- **iOS Safari Audio & Call Reliability (`WhisperScreen.tsx`, `App.tsx`, `index.ts`):**
+  - Removed `AudioContext` / `createMediaElementSource` from `WhisperScreen.tsx` (retaining smooth CSS breathing animation & word highlight) and guarded `readyState >= 1` before setting `currentTime = 0` so iOS Safari never mutes playback or throws `InvalidStateError`.
+  - Preserved all of PR #2 (`sparkText.ts`, native-language `SparkReplyView` / `VoiceRecorder`, dialed-only `CallSessionBar` debrief & `Cancel` flow).
+- **Security, Quotas & Cache Hygiene (`apps/api/src/index.ts`, `apps/api/src/routes.test.ts`):**
+  - **H4 & H3:** Isolated `/api/join/:token*` exclusively to `group_id = group.id` (no circle-wide episode leak), added a `25/24h` D1 cap on `POST /api/join/:token/story`, and gave `/api/join/:token/adda/.../prepare` its own `10/min` IP rate-limit bucket.
+  - **H2, M1, M2, M4, M5, L1, L2:** Made `POST /api/calls/:sessionId/end` idempotent (`alreadyEnded: true`), capped `call_capture` to `6` chunks per call with post-debrief cleanup & 5-cue trim, cleared `whispers` & `care_states` when `0` drops remain, rolled back `sparks` on DB insert failure, kept at most `5` `adda_episodes` per circle, prevented `ensureStarterMembers` resurrection after deleting all demo contacts, masked unexpected 500s in `app.onError`, and added SQLite-backed Worker route tests (`routes.test.ts`).
+
 ## [0.5.1] - 2026-12-27 (User-Directed Whisper Prompt, Classic-Colloquial & Delete Contact)
 
 ### Added & Changed

@@ -166,17 +166,34 @@ async function parseJson<T>(res: Response): Promise<T> {
   return payload as T;
 }
 
-async function postJson<T>(
+async function requestJson<T>(
+  method: 'POST' | 'PATCH',
   path: string,
   body: unknown,
   auth?: string | AuthCredentials,
 ): Promise<T> {
   const res = await fetch(apiUrl(path), {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json', ...authHeaders(auth) },
     body: JSON.stringify(body),
   });
   return parseJson<T>(res);
+}
+
+async function postJson<T>(
+  path: string,
+  body: unknown,
+  auth?: string | AuthCredentials,
+): Promise<T> {
+  return requestJson<T>('POST', path, body, auth);
+}
+
+async function patchJson<T>(
+  path: string,
+  body: unknown,
+  auth?: string | AuthCredentials,
+): Promise<T> {
+  return requestJson<T>('PATCH', path, body, auth);
 }
 
 async function deleteJson<T>(path: string, auth?: string | AuthCredentials): Promise<T> {
@@ -232,6 +249,19 @@ export async function createMember(
   auth: string | AuthCredentials,
 ): Promise<Member> {
   const data = await postJson<{ member: Member }>('/api/members', input, auth);
+  return data.member;
+}
+
+export async function updateMember(
+  memberId: string,
+  input: { name: string; relation: string; phoneNumber: string; preferredLanguage: string },
+  auth: string | AuthCredentials,
+): Promise<Member> {
+  const data = await patchJson<{ ok: boolean; member: Member }>(
+    `/api/members/${encodeURIComponent(memberId)}`,
+    input,
+    auth,
+  );
   return data.member;
 }
 
