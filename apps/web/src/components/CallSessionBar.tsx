@@ -594,6 +594,7 @@ export function CallSessionBar({
       <div className="flex flex-col gap-2 sm:flex-row">
         <a
           href={`tel:${member.phoneNumber}`}
+          onClick={() => setShowDebrief(true)}
           className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-3 text-center text-sm font-semibold text-white"
         >
           📞 Dial {member.name}
@@ -677,7 +678,7 @@ export function CallSessionBar({
 
       {showDebrief && (
         <div className="space-y-2.5 rounded-lg border border-[#E8DEC8] bg-white p-3">
-          <p className="text-xs font-semibold text-[#1F1A14]">Quick Debrief (Optional)</p>
+          <p className="text-xs font-semibold text-[#1F1A14]">How was the call? (Optional)</p>
           <input
             value={debriefNotes}
             onChange={(e) => setDebriefNotes(e.target.value)}
