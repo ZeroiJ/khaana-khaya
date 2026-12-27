@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.4.1] - 2026-12-27 (Passcode-Protected Reads/Audio, Freshness Sorting & Signature UI)
+
+### Added & Changed
+- **Calm Natural Bulbul Voices (`apps/api/src/lib/sarvam.ts`, `apps/api/src/validation.test.ts`):**
+  - Added `getCalmSpeaker(lang)` mapping all 11 Sarvam languages (e.g. `hi-IN` → `shubh_enhi_companion`, `en-IN` → `simran_en_conversation`, `mr-IN` → `ishita_mr_conversational`, `od-IN`/`or-IN` → `rashmita_or_companion`) with `temperature: 0.25` and `pace: 0.98` instead of the default ad-style voice.
+- **Call Flow & Cellular Mic Fixes (`apps/web/src/components/CallSessionBar.tsx`, `apps/web/src/components/WhisperScreen.tsx`, `apps/web/src/App.tsx`):**
+  - Contacts without cached whisper audio go straight to **Dial + Quick Debrief** on **Call `[Name]`** without an empty whisper screen.
+  - Synchronous `audio.play()` inside the tap gesture when launching `WhisperScreen`, plus consecutive `422` chunk-silence auto-stop after 2 empty segments (`Live Call Listen`) and persistent **How was the call? (Quick Debrief — saved as text only)** on return from `tel:`.
+- **Shared Freshness Sorting (`packages/shared/src/languages.ts`, `packages/shared/src/languages.test.ts`):**
+  - Ported Archi's `hasFreshCareState(member)` check into `sortMembersByUrgency`, `RadarPanel.tsx`, and `App.tsx` so stale pre-call Prism urgency scores are ignored once a call is logged until a fresh voice drop or `/radar/refresh` updates `care_states`.
+- **Full Circle Read & Audio Protection (`apps/api/src/index.ts`, `apps/web/src/lib/audio.ts`, `apps/web/src/lib/api.ts`, `apps/web/src/components/AddaPanel.tsx`, `apps/web/src/App.tsx`):**
+  - Extracted shared `requireAppPasscode` reused by both `guardMutation` and `guardRead`, locking `GET /api/members`, `GET /api/members/:id/drops`, `GET /api/members/:id/whisper/audio`, `GET /api/adda/latest`, and `GET /api/adda/:episodeId/segment/:idx/audio` behind `X-App-Passcode` when `APP_PASSCODE` is set.
+  - Kept `GET /api/health` and elder link-scoped Chai Spark routes (`/api/sparks/:token`, `/audio`, `/reply`) accessible without `APP_PASSCODE`.
+  - Added `loadProtectedAudioUrl` in `apps/web/src/lib/audio.ts` to fetch Whisper and Sunday Adda MP3s via `X-App-Passcode` into revocable Blob URLs (never putting passcodes in URLs), and wired automatic unlock re-fetches when passcode changes.
+- **Archi's 3 Signature UI Upgrades (`apps/web/src/App.tsx`, `apps/web/src/components/WhisperScreen.tsx`, `apps/web/src/components/RadarPanel.tsx`):**
+  - Upgraded header to a responsive 11-language big-script `"Khaana khaya?"` opening cycling across all 11 Sarvam languages.
+  - Built full-screen warm-dark `WhisperScreen` with Web Audio `AnalyserNode` pulsing aura (plus CSS breath fallback), progressive word-by-word highlight, smooth transition to centered **`📞 Dial`** (`tel:`), and handoff into `CallSessionBar`.
+  - Added circular **Orbiting Family Radar** at the top of `RadarPanel` positioning members dynamically by `daysSinceLastCall` and fresh urgency with smooth `700ms` transitions.
+
 ## [0.4.0] - 2026-12-26 (Day 3–4 Feature Freeze — Sarvam Prism Care Radar & Sunday Adda)
 
 ### Added & Changed

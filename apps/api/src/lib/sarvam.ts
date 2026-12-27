@@ -276,11 +276,31 @@ export async function generateSparkQuestion(
   }
 }
 
+const CALM_SPEAKER_BY_LANG: Record<string, string> = {
+  'hi-IN': 'shubh_enhi_companion',
+  'en-IN': 'simran_en_conversation',
+  'mr-IN': 'ishita_mr_conversational',
+  'bn-IN': 'roopa_bn_conversational',
+  'gu-IN': 'pooja_gu_conversational',
+  'kn-IN': 'chaitra_kn_conversation',
+  'ml-IN': 'anagha_ml_companion',
+  'od-IN': 'rashmita_or_companion',
+  'pa-IN': 'anand_pa_conversation',
+  'ta-IN': 'gokul_ta_narration',
+  'te-IN': 'kavitha_te_conversation',
+};
+
+export function getCalmSpeaker(lang: string): string {
+  const normalized = normalizeLanguageCode(lang);
+  return CALM_SPEAKER_BY_LANG[normalized] ?? 'shubh_enhi_companion';
+}
+
 export async function synthesizeWhisperMp3(
   apiKey: string,
   text: string,
   lang: string,
 ): Promise<Uint8Array> {
+  const ttsLang = getLanguageCode(lang, 'tts');
   const res = await fetch(`${SARVAM_BASE}/text-to-speech/stream`, {
     method: 'POST',
     headers: {
@@ -289,9 +309,12 @@ export async function synthesizeWhisperMp3(
     },
     body: JSON.stringify({
       text: text.trim().slice(0, 1000),
-      language_code: getLanguageCode(lang, 'tts'),
+      language_code: ttsLang,
+      speaker: getCalmSpeaker(ttsLang),
       model: 'bulbul:v4-flash',
       output_audio_codec: 'mp3',
+      temperature: 0.25,
+      pace: 0.98,
     }),
   });
   if (!res.ok) {

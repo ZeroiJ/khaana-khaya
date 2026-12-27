@@ -18,6 +18,8 @@ import {
   validateSparkCreateInput,
   verifyQuotedHealthRaw,
 } from './lib/validation.ts';
+import { getCalmSpeaker } from './lib/sarvam.ts';
+import { SARVAM_LANGUAGES } from '@khaana/shared';
 
 test('validateMemberInput enforces required fields and normalizes Odia', () => {
   const bad = validateMemberInput({ name: '', relation: 'Mother', phoneNumber: '12345', preferredLanguage: 'hi-IN' });
@@ -207,4 +209,16 @@ test('validateResolvePromiseInput, validateAddaGenerateInput, and parseSegmentIn
   assert.equal(parseSegmentIndex('4', 4), null);
   assert.equal(parseSegmentIndex('-1', 4), null);
   assert.equal(parseSegmentIndex('1a', 4), null);
+});
+
+test('getCalmSpeaker maps all 11 Sarvam languages and or-IN to calm conversational voices', () => {
+  for (const lang of SARVAM_LANGUAGES) {
+    const speaker = getCalmSpeaker(lang.code);
+    assert.ok(speaker.length > 0 && speaker !== 'shubh_enhi_ads', `Bad speaker for ${lang.code}`);
+  }
+  assert.equal(getCalmSpeaker('hi-IN'), 'shubh_enhi_companion');
+  assert.equal(getCalmSpeaker('en-IN'), 'simran_en_conversation');
+  assert.equal(getCalmSpeaker('mr-IN'), 'ishita_mr_conversational');
+  assert.equal(getCalmSpeaker('or-IN'), 'rashmita_or_companion');
+  assert.equal(getCalmSpeaker('od-IN'), 'rashmita_or_companion');
 });

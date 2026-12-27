@@ -31,8 +31,8 @@
 3. **Never Bake Relative Days Into Whisper Audio:** Never say *"it's been 5 days"* in cached MP3 audio (it goes stale tomorrow). Put timeless reminders in the audio; show `daysSinceLastCall` dynamically on the card.
 4. **Non-Blocking Drop Save (`Save` Fast → Background `/whisper/refresh`):** `POST /api/drops` only runs transcription + canonical English + D1 insert and immediately returns `201 Saved`. The browser triggers `POST /api/members/:id/whisper/refresh` separately so users never wait on 6 chained Sarvam calls.
 5. **Public Link & Credit Protection:**
-   - Guard app mutations (`/drops`, `/sparks` create, `/whisper/refresh`, `/demo/seed`) with a lightweight Circle Passcode / Demo session check + per-IP rate limit on Worker endpoints.
-   - Parent `/spark/:token` endpoints validate high-entropy tokens, cap audio at **25s**, enforce `status === "pending"` (1 reply per link), and rate-limit by IP so strangers can't drain hackathon credits.
+   - Guard circle read & write endpoints (`/members`, `/drops`, `/whisper/*`, `/radar/*`, `/adda/*`, `/demo/seed`) behind `APP_PASSCODE` (`X-App-Passcode`) + per-IP rate limits on Worker endpoints.
+   - Parent `/spark/:token` endpoints stay link-scoped (no circle passcode) and validate high-entropy UUID tokens, cap audio at **25s**, enforce `status === "pending"` (1 reply per link), and rate-limit by IP so strangers can't drain hackathon credits.
 6. **Recording, Audio & Limits:**
    - **Hard `25s` mic cap** (`Dictate` & `Saaras` REST both max out at `30s`).
    - **iPhone Safari `MediaRecorder`:** Detect `isTypeSupported` (`audio/webm` vs `audio/mp4`/`aac`), preserve matching filename extension in `FormData`, serve MP3 via **`POST /text-to-speech/stream`** (zero base64 decode on Workers `10 ms` CPU cap).
@@ -87,7 +87,7 @@
 - **Archi (`apps/web` + Growth):**
   - [x] **Family Radar UI:** Cards sorted by Prism urgency showing dynamic `daysSinceLastCall`, pending promises, and **exact raw-transcript quote + labeled `(Translated)` line** (zero diagnoses).
   - [x] **Post-Call Debrief UI:** 25s quick wrap-up modal after tapping Call + PWA icon/install polish.
-  - [ ] End-to-end Core Wingman QA across both phones/desktops; push Day-3 commits + `#uForm` + social posts.
+  - [ ] End-to-end Core Wingman QA across both phones/desktops (Android PWA testing + borrowed-iPhone Safari check before Dec 28); push Day-3 commits + `#uForm` + social posts.
 
 ---
 

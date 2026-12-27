@@ -14,6 +14,7 @@ const SEGMENT_MS = 20_000;
 const MAX_ENTRIES = 15;
 const MAX_PENDING_CHUNKS = 5;
 const MAX_PENDING_CHUNK_BYTES = 350_000;
+const MAX_CONSECUTIVE_422 = 2;
 
 export interface CallLogEntry {
   id: string;
@@ -121,6 +122,8 @@ interface CallSessionBarProps {
   stage: 'listening' | 'ready';
   speechLang: string;
   passcode: string;
+  hideDialButton?: boolean;
+  initialShowDebrief?: boolean;
   onSkipWhisper: () => void;
   onCallEnded: (result: { memberId: string; lastCalledAt: number; drop?: SavedDrop }) => void;
   onCaptureSaved: (drop: SavedDrop) => void;
@@ -133,6 +136,8 @@ export function CallSessionBar({
   stage,
   speechLang,
   passcode,
+  hideDialButton = false,
+  initialShowDebrief = false,
   onSkipWhisper,
   onCallEnded,
   onCaptureSaved,
@@ -153,7 +158,7 @@ export function CallSessionBar({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
 
-  const [showDebrief, setShowDebrief] = useState(false);
+  const [showDebrief, setShowDebrief] = useState(initialShowDebrief || !member.hasWhisper);
   const [debriefNotes, setDebriefNotes] = useState('');
   const [isEnding, setIsEnding] = useState(false);
 
@@ -164,12 +169,21 @@ export function CallSessionBar({
   const wantContinueRef = useRef(false);
   const manualStopRef = useRef(false);
   const listeningRef = useRef(false);
+  const dialedRef = useRef(initialShowDebrief);
+  const consecutive422Ref = useRef(0);
   const stopWaiterRef = useRef<(() => void) | null>(null);
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
   const pendingRef = useRef(pendingChunks);
   pendingRef.current = pendingChunks;
+
+  useEffect(() => {
+    if (initialShowDebrief) {
+      dialedRef.current = true;
+      setShowDebrief(true);
+    }
+  }, [initialShowDebrief]);
 
   const persistBuffer = useCallback(
     (nextEntries: CallLogEntry[], nextPending: PendingAudioChunk[]) => {
@@ -219,9 +233,9 @@ export function CallSessionBar({
     setSegmentElapsedMs(0);
   }
 
-  const handleMicStolen = useCallback(() => {
-    if (!listeningRef.current || manualStopRef.current) return;
+  const stopListeningWithNotice = useCallback((notice: string) => {
     wantContinueRef.current = false;
+    manualStopRef.current = true;
     clearSegmentTimers();
     if (recorderRef.current?.state === 'recording') {
       try {
@@ -232,8 +246,13 @@ export function CallSessionBar({
     }
     releaseStream();
     setShowDebrief(true);
-    setMicNotice('Phone dialer took the mic — tap Quick Debrief when your call ends');
+    setMicNotice(notice);
   }, []);
+
+  const handleMicStolen = useCallback(() => {
+    if (!listeningRef.current || manualStopRef.current) return;
+    stopListeningWithNotice('Phone dialer took the mic — use Quick Debrief when your call ends.');
+  }, [stopListeningWithNotice]);
 
   useEffect(() => {
     return () => {
@@ -252,8 +271,11 @@ export function CallSessionBar({
 
   useEffect(() => {
     function onVisibilityChange() {
+      if (document.visibilityState !== 'visible') return;
+      if (dialedRef.current) {
+        setShowDebrief(true);
+      }
       if (
-        document.visibilityState === 'visible' &&
         listeningRef.current &&
         streamRef.current?.getTracks().some((t) => t.readyState === 'ended')
       ) {
@@ -317,6 +339,7 @@ export function CallSessionBar({
           },
           passcode,
         );
+        consecutive422Ref.current = 0;
         const syncedEntry: CallLogEntry = {
           id: chunkId,
           text: drop.rawTranscript || drop.cleanText,
@@ -338,11 +361,17 @@ export function CallSessionBar({
         if (err instanceof ApiError && err.status === 401) {
           onAuthError(err);
         }
-        if (err instanceof ApiError && (err.status === 422 || err.status === 403 || err.status === 400)) {
-          // No speech or invalid session — don't keep retrying empty noise.
-          if (err.status !== 422) {
-            setSyncError(err.message);
+        if (err instanceof ApiError && err.status === 422) {
+          consecutive422Ref.current += 1;
+          if (consecutive422Ref.current >= MAX_CONSECUTIVE_422 && listeningRef.current) {
+            stopListeningWithNotice(
+              "No audio reached the browser mic — single-phone cellular calls mute browser recording. Use 'How was the call?' Quick Debrief below after hanging up, or run Live Listen from a laptop on speakerphone.",
+            );
           }
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 403 || err.status === 400)) {
+          setSyncError(err.message);
           return;
         }
         setSyncError(err instanceof Error ? err.message : 'Offline — queued chunk locally.');
@@ -351,7 +380,16 @@ export function CallSessionBar({
         setIsSyncing(false);
       }
     },
-    [member.id, onAuthError, onCaptureSaved, passcode, persistBuffer, queuePendingChunk, session.id],
+    [
+      member.id,
+      onAuthError,
+      onCaptureSaved,
+      passcode,
+      persistBuffer,
+      queuePendingChunk,
+      session.id,
+      stopListeningWithNotice,
+    ],
   );
 
   const flushPendingChunks = useCallback(async () => {
@@ -462,6 +500,7 @@ export function CallSessionBar({
 
     setMicNotice(null);
     setSyncError(null);
+    consecutive422Ref.current = 0;
 
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setMicNotice('Live mic capture is unsupported here. Use Quick Debrief after your call.');
@@ -592,13 +631,18 @@ export function CallSessionBar({
       </div>
 
       <div className="flex flex-col gap-2 sm:flex-row">
-        <a
-          href={`tel:${member.phoneNumber}`}
-          onClick={() => setShowDebrief(true)}
-          className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-3 text-center text-sm font-semibold text-white"
-        >
-          📞 Dial {member.name}
-        </a>
+        {!hideDialButton && (
+          <a
+            href={`tel:${member.phoneNumber}`}
+            onClick={() => {
+              dialedRef.current = true;
+              setShowDebrief(true);
+            }}
+            className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-3 text-center text-sm font-semibold text-white"
+          >
+            📞 Dial {member.name}
+          </a>
+        )}
         <button
           type="button"
           disabled={isEnding}
@@ -614,6 +658,28 @@ export function CallSessionBar({
             : '🎙️ Live Call Listen (Speakerphone)'}
         </button>
       </div>
+
+      {showDebrief && (
+        <div className="space-y-2.5 rounded-lg border border-[#E8DEC8] bg-white p-3">
+          <p className="text-xs font-semibold text-[#1F1A14]">
+            How was the call? (Quick Debrief — saved as text only)
+          </p>
+          <input
+            value={debriefNotes}
+            onChange={(e) => setDebriefNotes(e.target.value)}
+            placeholder={`Quick note about ${member.name}'s call...`}
+            maxLength={1000}
+            className="w-full rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
+          />
+          <VoiceRecorder
+            disabled={isEnding}
+            isSaving={isEnding}
+            buttonLabel="Record 25s Quick Debrief"
+            saveLabel="Save Debrief & End Call"
+            onSave={(clip) => finalizeCall(clip)}
+          />
+        </div>
+      )}
 
       {isListening && (
         <div className="flex items-center gap-2 rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs font-medium text-[#9B291B]">
@@ -673,26 +739,6 @@ export function CallSessionBar({
               </li>
             ))}
           </ul>
-        </div>
-      )}
-
-      {showDebrief && (
-        <div className="space-y-2.5 rounded-lg border border-[#E8DEC8] bg-white p-3">
-          <p className="text-xs font-semibold text-[#1F1A14]">How was the call? (Optional)</p>
-          <input
-            value={debriefNotes}
-            onChange={(e) => setDebriefNotes(e.target.value)}
-            placeholder={`Quick note about ${member.name}'s call...`}
-            maxLength={1000}
-            className="w-full rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
-          />
-          <VoiceRecorder
-            disabled={isEnding}
-            isSaving={isEnding}
-            buttonLabel="Record 25s Quick Debrief"
-            saveLabel="Save Debrief & End Call"
-            onSave={(clip) => finalizeCall(clip)}
-          />
         </div>
       )}
 

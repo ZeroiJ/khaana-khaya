@@ -1,5 +1,5 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { SARVAM_LANGUAGES, sortMembersByUrgency } from '@khaana/shared';
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { hasFreshCareState, SARVAM_LANGUAGES, sortMembersByUrgency } from '@khaana/shared';
 import { AddaPanel } from './components/AddaPanel';
 import { CallSessionBar, readCallBuffer } from './components/CallSessionBar';
 import {
@@ -10,6 +10,7 @@ import {
 } from './components/RadarPanel';
 import { SparkReplyView } from './components/SparkReplyView';
 import { VoiceRecorder, type RecordedClip } from './components/VoiceRecorder';
+import { WhisperScreen } from './components/WhisperScreen';
 import {
   ApiError,
   type CallSession,
@@ -29,12 +30,20 @@ import {
   uploadDrop,
   whisperAudioUrl,
 } from './lib/api';
+import { loadProtectedAudioUrl } from './lib/audio';
 
-const SUBTITLES = [
-  'खाना खाया? · Did you eat?',
-  'जेवलास का? · Kya khaya aaj?',
-  'சாப்பிட்டியா? · Khaya kya?',
-  'Call family with warmth, not guilt.',
+const HERO_PHRASES: ReadonlyArray<{ script: string; language: string }> = [
+  { script: 'खाना खाया?', language: 'Hindi' },
+  { script: 'Did you eat?', language: 'English' },
+  { script: 'जेवलास का?', language: 'Marathi' },
+  { script: 'சாப்பிட்டியா?', language: 'Tamil' },
+  { script: 'খেয়েছো?', language: 'Bengali' },
+  { script: 'જમ્યા?', language: 'Gujarati' },
+  { script: 'ಊಟ ಆಯ್ತಾ?', language: 'Kannada' },
+  { script: 'ഭക്ഷണം കഴിച്ചോ?', language: 'Malayalam' },
+  { script: 'ଖାଇଲଣି?', language: 'Odia' },
+  { script: 'ਰੋਟੀ ਖਾਧੀ?', language: 'Punjabi' },
+  { script: 'తిన్నావా?', language: 'Telugu' },
 ];
 
 const PASSCODE_STORAGE_KEY = 'khaya_passcode';
@@ -61,7 +70,7 @@ export function App() {
 
 function WingmanApp() {
   const [tab, setTab] = useState<'wingman' | 'radar' | 'adda'>('wingman');
-  const [subtitleIdx, setSubtitleIdx] = useState(0);
+  const [heroIdx, setHeroIdx] = useState(0);
   const [members, setMembers] = useState<Member[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -84,19 +93,21 @@ function WingmanApp() {
   const [whisperLang, setWhisperLang] = useState('');
   const [isSavingDrop, setIsSavingDrop] = useState(false);
   const [isRefreshingWhisper, setIsRefreshingWhisper] = useState(false);
-  const [refreshingRadar, setRefreshingRadar] = useState(false);
-  const [resolvingPromiseIdx, setResolvingPromiseIdx] = useState<number | null>(null);
+  const [refreshingRadarMemberId, setRefreshingRadarMemberId] = useState<string | null>(null);
+  const [resolvingPromiseKey, setResolvingPromiseKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [lastDrop, setLastDrop] = useState<SavedDrop | null>(null);
   const [recentDrops, setRecentDrops] = useState<SavedDrop[]>([]);
   const [audioVersion, setAudioVersion] = useState<number>(() => Date.now());
+  const [whisperPlayableUrl, setWhisperPlayableUrl] = useState<string | null>(null);
   const whisperAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [activeCall, setActiveCall] = useState<{
     session: CallSession;
     stage: 'listening' | 'ready';
   } | null>(null);
+  const [whisperScreenOpen, setWhisperScreenOpen] = useState(false);
   const [startingCall, setStartingCall] = useState(false);
 
   const [showSparkPanel, setShowSparkPanel] = useState(false);
@@ -107,35 +118,44 @@ function WingmanApp() {
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      setSubtitleIdx((prev) => (prev + 1) % SUBTITLES.length);
-    }, 3200);
+      setHeroIdx((prev) => (prev + 1) % HERO_PHRASES.length);
+    }, 2600);
     return () => window.clearInterval(id);
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    async function init() {
-      try {
-        const [health, list] = await Promise.all([fetchHealth(), fetchMembers()]);
-        if (!active) return;
-        setPasscodeRequired(health.passcodeRequired);
-        if (health.passcodeRequired && !localStorage.getItem(PASSCODE_STORAGE_KEY)) {
-          setShowPasscodeBox(true);
-        }
-        setMembers(list);
-        if (list.length > 0) setSelectedId(list[0].id);
-      } catch (err) {
-        if (!active) return;
-        setLoadError(err instanceof Error ? err.message : 'Could not connect to API.');
-      } finally {
-        if (active) setLoading(false);
+  const loadCircleMembers = useCallback(async (activePasscode: string) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const health = await fetchHealth();
+      setPasscodeRequired(health.passcodeRequired);
+      if (health.passcodeRequired && !activePasscode) {
+        setShowPasscodeBox(true);
+        setMembers([]);
+        setLoading(false);
+        return;
       }
+
+      const list = await fetchMembers(activePasscode);
+      setMembers(list);
+      setSelectedId((prev) => (prev && list.some((m) => m.id === prev) ? prev : list[0]?.id ?? ''));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setPasscodeRequired(true);
+        setShowPasscodeBox(true);
+        setMembers([]);
+        setLoadError('Enter your circle passcode to unlock family notes.');
+      } else {
+        setLoadError(err instanceof Error ? err.message : 'Could not connect to API.');
+      }
+    } finally {
+      setLoading(false);
     }
-    init();
-    return () => {
-      active = false;
-    };
   }, []);
+
+  useEffect(() => {
+    void loadCircleMembers(passcode);
+  }, [passcode, loadCircleMembers]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -161,20 +181,64 @@ function WingmanApp() {
     }
 
     let active = true;
-    fetchMemberDrops(selectedId)
+    fetchMemberDrops(selectedId, passcode)
       .then((drops) => {
         if (active) setRecentDrops(drops);
       })
-      .catch(() => {
-        if (active) setRecentDrops([]);
+      .catch((err) => {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setPasscodeRequired(true);
+          setShowPasscodeBox(true);
+        }
+        setRecentDrops([]);
       });
     return () => {
       active = false;
     };
-  }, [selectedId]);
+  }, [selectedId, passcode]);
 
   const sortedMembers = sortMembersByUrgency(members);
   const selectedMember = sortedMembers.find((m) => m.id === selectedId) ?? null;
+
+  useEffect(() => {
+    if (!selectedMember?.hasWhisper) {
+      setWhisperPlayableUrl(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let revoke = () => {};
+    let active = true;
+
+    loadProtectedAudioUrl(
+      whisperAudioUrl(selectedMember.id, audioVersion),
+      passcode,
+      controller.signal,
+    )
+      .then((loaded) => {
+        if (!active) {
+          loaded.revoke();
+          return;
+        }
+        revoke = loaded.revoke;
+        setWhisperPlayableUrl(loaded.url);
+      })
+      .catch((err) => {
+        if (!active || controller.signal.aborted) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setPasscodeRequired(true);
+          setShowPasscodeBox(true);
+        }
+        setWhisperPlayableUrl(null);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      revoke();
+    };
+  }, [selectedMember?.id, selectedMember?.hasWhisper, audioVersion, passcode]);
 
   function handlePasscodeSave(e: FormEvent) {
     e.preventDefault();
@@ -183,6 +247,7 @@ function WingmanApp() {
     setPasscode(clean);
     setShowPasscodeBox(false);
     setActionError(null);
+    setLoadError(null);
   }
 
   function handleApiFailure(err: unknown) {
@@ -199,6 +264,7 @@ function WingmanApp() {
     setActionError(null);
     setCreatedSpark(null);
     setCustomQuestion('');
+    setWhisperScreenOpen(false);
   }
 
   async function handleLoadDemo() {
@@ -207,12 +273,12 @@ function WingmanApp() {
     setSeedingDemo(true);
     try {
       await seedDemoFamily(passcode);
-      const list = await fetchMembers();
+      const list = await fetchMembers(passcode);
       setMembers(list);
       const target = list.find((m) => m.id === selectedId) ?? list[0] ?? null;
       if (target) {
         selectMember(target.id);
-        const drops = await fetchMemberDrops(target.id).catch(() => []);
+        const drops = await fetchMemberDrops(target.id, passcode).catch(() => []);
         setRecentDrops(drops);
         if (!target.hasWhisper) {
           void triggerWhisperRefresh(target.id, whisperLang || undefined);
@@ -278,30 +344,30 @@ function WingmanApp() {
   }
 
   async function handleRefreshRadar(memberId: string) {
-    if (refreshingRadar) return;
+    if (refreshingRadarMemberId) return;
     setActionError(null);
-    setRefreshingRadar(true);
+    setRefreshingRadarMemberId(memberId);
     try {
       const careState = await refreshMemberRadar(memberId, passcode);
       setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, careState } : m)));
     } catch (err) {
       handleApiFailure(err);
     } finally {
-      setRefreshingRadar(false);
+      setRefreshingRadarMemberId(null);
     }
   }
 
   async function handleResolvePromise(memberId: string, index: number) {
-    if (resolvingPromiseIdx !== null) return;
+    if (resolvingPromiseKey !== null) return;
     setActionError(null);
-    setResolvingPromiseIdx(index);
+    setResolvingPromiseKey(`${memberId}:${index}`);
     try {
       const careState = await resolveMemberPromise(memberId, { index }, passcode);
       setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, careState } : m)));
     } catch (err) {
       handleApiFailure(err);
     } finally {
-      setResolvingPromiseIdx(null);
+      setResolvingPromiseKey(null);
     }
   }
 
@@ -327,7 +393,7 @@ function WingmanApp() {
       // Fire background whisper synthesis + pick up background Prism Radar state.
       void triggerWhisperRefresh(selectedMember.id, whisperLang || undefined);
       window.setTimeout(() => {
-        void fetchMembers()
+        void fetchMembers(passcode)
           .then((list) => setMembers(list))
           .catch(() => {});
       }, 2500);
@@ -353,47 +419,57 @@ function WingmanApp() {
   async function handleStartCallFlow() {
     if (!selectedMember || startingCall) return;
     setActionError(null);
-    setStartingCall(true);
 
-    // Start audio synchronously inside tap gesture so iOS Safari allows playback.
-    const audioEl = whisperAudioRef.current;
-    let playPromise: Promise<void> | null = null;
-    if (selectedMember.hasWhisper && audioEl) {
-      audioEl.currentTime = 0;
-      playPromise = audioEl.play().catch(() => {
-        setActionError('Tap Play on the whisper audio below, or press Skip to dial.');
-      });
+    const hasCachedAudio = Boolean(selectedMember.hasWhisper && whisperPlayableUrl);
+    const existingSession =
+      activeCall?.session.memberId === selectedMember.id ? activeCall.session : null;
+
+    if (hasCachedAudio && whisperAudioRef.current) {
+      // Play synchronously inside tap gesture so iOS/Android never demand a second click.
+      const el = whisperAudioRef.current;
+      el.currentTime = 0;
+      void el.play().catch(() => {});
+      setWhisperScreenOpen(true);
+
+      if (!existingSession) {
+        setStartingCall(true);
+        try {
+          const session = await startCallSession(selectedMember.id, passcode);
+          setActiveCall({ session, stage: 'listening' });
+        } catch (err) {
+          if (!el.paused) el.pause();
+          setWhisperScreenOpen(false);
+          handleApiFailure(err);
+        } finally {
+          setStartingCall(false);
+        }
+      } else {
+        setActiveCall({ session: existingSession, stage: 'listening' });
+      }
+      return;
     }
 
+    // Call #1 (no cached whisper): go straight to Dial + Quick Debrief without empty whisper delay.
+    setWhisperScreenOpen(false);
+    if (existingSession) {
+      setActiveCall({ session: existingSession, stage: 'ready' });
+      return;
+    }
+
+    setStartingCall(true);
     try {
-      const session =
-        activeCall?.session.memberId === selectedMember.id
-          ? activeCall.session
-          : await startCallSession(selectedMember.id, passcode);
-
-      if (!selectedMember.hasWhisper) {
-        setActiveCall({ session, stage: 'ready' });
-        return;
-      }
-
-      setActiveCall({ session, stage: 'listening' });
-      if (playPromise) await playPromise;
+      const session = await startCallSession(selectedMember.id, passcode);
+      setActiveCall({ session, stage: 'ready' });
     } catch (err) {
-      if (audioEl && !audioEl.paused) audioEl.pause();
       handleApiFailure(err);
     } finally {
       setStartingCall(false);
     }
   }
 
-  function handleSkipWhisper() {
-    const audioEl = whisperAudioRef.current;
-    if (audioEl && !audioEl.paused) audioEl.pause();
-    setActiveCall((prev) => (prev ? { ...prev, stage: 'ready' } : null));
-  }
-
   function handleCallEnded(result: { memberId: string; lastCalledAt: number; drop?: SavedDrop }) {
     setActiveCall(null);
+    setWhisperScreenOpen(false);
     setMembers((prev) =>
       prev.map((m) =>
         m.id === result.memberId
@@ -404,12 +480,12 @@ function WingmanApp() {
     if (result.drop) {
       setLastDrop(result.drop);
     }
-    void fetchMemberDrops(result.memberId)
+    void fetchMemberDrops(result.memberId, passcode)
       .then((drops) => setRecentDrops(drops))
       .catch(() => {});
     // Sync background-refreshed whisper & Prism Radar once waitUntil finishes.
     window.setTimeout(() => {
-      void fetchMembers()
+      void fetchMembers(passcode)
         .then((list) => {
           setMembers(list);
           setAudioVersion(Date.now());
@@ -458,36 +534,64 @@ function WingmanApp() {
       )}`
     : '';
 
+  const hero = HERO_PHRASES[heroIdx];
   const careState = selectedMember?.careState ?? null;
-  const selectedUrgency = urgencyMeta(careState?.urgencyChoice);
-  const selectedTone = emotionalToneLabel(careState?.emotionalTone);
+  const freshCare = selectedMember && hasFreshCareState(selectedMember) ? careState : null;
+  const selectedUrgency = urgencyMeta(freshCare?.urgencyChoice);
+  const selectedTone = emotionalToneLabel(freshCare?.emotionalTone);
 
   return (
     <div className="min-h-screen bg-[#FAF6EE] px-4 py-6 text-[#1F1A14]">
+      {whisperScreenOpen && selectedMember && selectedMember.hasWhisper && whisperPlayableUrl && (
+        <WhisperScreen
+          member={selectedMember}
+          session={
+            activeCall && activeCall.session.memberId === selectedMember.id
+              ? activeCall.session
+              : null
+          }
+          audioRef={whisperAudioRef}
+          speechLang={speechLang}
+          passcode={passcode}
+          onClose={() => setWhisperScreenOpen(false)}
+          onCallEnded={handleCallEnded}
+          onCaptureSaved={(drop) => {
+            setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
+          }}
+          onAuthError={handleApiFailure}
+        />
+      )}
+
       <main className="mx-auto max-w-md space-y-4">
-        <header className="flex items-start justify-between gap-2">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-[#1F1A14]">Khaana Khaya?</h1>
-            <p className="mt-0.5 text-sm text-[#6B5E4C] transition-opacity">{SUBTITLES[subtitleIdx]}</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              disabled={seedingDemo}
-              onClick={handleLoadDemo}
-              className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#B85D19] disabled:opacity-50"
-            >
-              {seedingDemo ? 'Seeding...' : 'Load Demo'}
-            </button>
-            {(passcodeRequired || passcode) && (
+        <header className="space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-3xl font-bold tracking-tight text-[#1F1A14] sm:text-4xl">
+                {hero.script}
+              </p>
+              <p className="mt-1 text-xs font-medium text-[#6B5E4C]">
+                {hero.language} · <span className="font-semibold text-[#B85D19]">Khaana Khaya?</span>
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 pt-1">
               <button
                 type="button"
-                onClick={() => setShowPasscodeBox((v) => !v)}
-                className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
+                disabled={seedingDemo}
+                onClick={handleLoadDemo}
+                className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#B85D19] disabled:opacity-50"
               >
-                {passcode ? 'Passcode ✓' : 'Set Passcode'}
+                {seedingDemo ? 'Seeding...' : 'Load Demo'}
               </button>
-            )}
+              {(passcodeRequired || passcode) && (
+                <button
+                  type="button"
+                  onClick={() => setShowPasscodeBox((v) => !v)}
+                  className="rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#6B5E4C]"
+                >
+                  {passcode ? 'Passcode ✓' : 'Set Passcode'}
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
@@ -533,7 +637,7 @@ function WingmanApp() {
               type="submit"
               className="rounded-lg bg-[#B85D19] px-3.5 py-2 text-sm font-semibold text-white"
             >
-              Save
+              Unlock
             </button>
           </form>
         )}
@@ -547,6 +651,10 @@ function WingmanApp() {
         {tab === 'radar' && (
           <RadarPanel
             members={sortedMembers}
+            refreshingMemberId={refreshingRadarMemberId}
+            resolvingKey={resolvingPromiseKey}
+            onRefreshRadar={(memberId) => void handleRefreshRadar(memberId)}
+            onResolvePromise={(memberId, index) => void handleResolvePromise(memberId, index)}
             onSelectMember={(memberId) => {
               selectMember(memberId);
               setTab('wingman');
@@ -562,7 +670,9 @@ function WingmanApp() {
               <div className="flex items-center gap-2 overflow-x-auto pb-1">
                 {sortedMembers.map((m) => {
                   const selected = m.id === selectedId;
-                  const meta = urgencyMeta(m.careState?.urgencyChoice);
+                  const meta = urgencyMeta(
+                    hasFreshCareState(m) ? m.careState?.urgencyChoice : null,
+                  );
                   return (
                     <button
                       key={m.id}
@@ -673,7 +783,11 @@ function WingmanApp() {
                     onClick={handleStartCallFlow}
                     className="flex-1 rounded-xl bg-[#2E6F40] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
                   >
-                    {startingCall ? 'Starting Call...' : `Call ${selectedMember.name}`}
+                    {startingCall
+                      ? 'Starting Call...'
+                      : activeCall?.session.memberId === selectedMember.id
+                        ? `Resume Call · ${selectedMember.name}`
+                        : `Call ${selectedMember.name}`}
                   </button>
                   <button
                     type="button"
@@ -684,22 +798,24 @@ function WingmanApp() {
                   </button>
                 </div>
 
-                {activeCall && activeCall.session.memberId === selectedMember.id && (
-                  <CallSessionBar
-                    key={activeCall.session.id}
-                    member={selectedMember}
-                    session={activeCall.session}
-                    stage={activeCall.stage}
-                    speechLang={speechLang}
-                    passcode={passcode}
-                    onSkipWhisper={handleSkipWhisper}
-                    onCallEnded={handleCallEnded}
-                    onCaptureSaved={(drop) => {
-                      setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
-                    }}
-                    onAuthError={handleApiFailure}
-                  />
-                )}
+                {!whisperScreenOpen &&
+                  activeCall &&
+                  activeCall.session.memberId === selectedMember.id && (
+                    <CallSessionBar
+                      key={activeCall.session.id}
+                      member={selectedMember}
+                      session={activeCall.session}
+                      stage="ready"
+                      speechLang={speechLang}
+                      passcode={passcode}
+                      onSkipWhisper={() => {}}
+                      onCallEnded={handleCallEnded}
+                      onCaptureSaved={(drop) => {
+                        setRecentDrops((prev) => [drop, ...prev].slice(0, 5));
+                      }}
+                      onAuthError={handleApiFailure}
+                    />
+                  )}
 
                 {showSparkPanel && (
                   <div className="space-y-3 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3.5">
@@ -828,15 +944,21 @@ function WingmanApp() {
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-xs font-semibold text-[#1F1A14]">Care Insights</span>
-                      {careState && (
+                      {freshCare ? (
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${selectedUrgency.pillClass}`}
                         >
                           {selectedUrgency.label}
-                          {careState.callNowProb != null
-                            ? ` · ${Math.round(careState.callNowProb * 100)}%`
+                          {freshCare.callNowProb != null
+                            ? ` · ${Math.round(freshCare.callNowProb * 100)}%`
                             : ''}
                         </span>
+                      ) : (
+                        careState && (
+                          <span className="rounded-full border border-[#E8DEC8] bg-white px-2 py-0.5 text-[11px] text-[#6B5E4C]">
+                            Recently called
+                          </span>
+                        )
                       )}
                       {selectedTone && (
                         <span className="text-[11px] text-[#6B5E4C]">· {selectedTone}</span>
@@ -844,11 +966,11 @@ function WingmanApp() {
                     </div>
                     <button
                       type="button"
-                      disabled={refreshingRadar}
+                      disabled={refreshingRadarMemberId !== null}
                       onClick={() => void handleRefreshRadar(selectedMember.id)}
                       className="shrink-0 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1 text-[11px] font-medium text-[#4A3F32] disabled:opacity-50"
                     >
-                      {refreshingRadar ? 'Scoring...' : 'Refresh Radar'}
+                      {refreshingRadarMemberId === selectedMember.id ? 'Scoring...' : 'Refresh Radar'}
                     </button>
                   </div>
 
@@ -884,11 +1006,11 @@ function WingmanApp() {
                           <span>{promise}</span>
                           <button
                             type="button"
-                            disabled={resolvingPromiseIdx !== null}
+                            disabled={resolvingPromiseKey !== null}
                             onClick={() => void handleResolvePromise(selectedMember.id, idx)}
                             className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
                           >
-                            {resolvingPromiseIdx === idx ? '...' : 'Done'}
+                            {resolvingPromiseKey === `${selectedMember.id}:${idx}` ? '...' : 'Done'}
                           </button>
                         </li>
                       ))}
@@ -954,17 +1076,11 @@ function WingmanApp() {
 
                       <audio
                         ref={whisperAudioRef}
+                        crossOrigin="anonymous"
                         controls
                         playsInline
                         preload="metadata"
-                        src={whisperAudioUrl(selectedMember.id, audioVersion)}
-                        onEnded={() => {
-                          setActiveCall((prev) =>
-                            prev && prev.stage === 'listening'
-                              ? { ...prev, stage: 'ready' }
-                              : prev,
-                          );
-                        }}
+                        src={whisperPlayableUrl ?? undefined}
                         className="w-full"
                       />
                     </div>

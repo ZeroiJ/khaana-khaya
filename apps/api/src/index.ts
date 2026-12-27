@@ -120,7 +120,7 @@ function rateLimitByIp(
   };
 }
 
-const guardMutation: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
+function checkAppPasscode(c: Context<{ Bindings: Env }>): Response | null {
   const expected = (c.env.APP_PASSCODE ?? '').trim();
   if (expected.length > 0) {
     const provided = (c.req.header('X-App-Passcode') ?? '').trim();
@@ -128,8 +128,22 @@ const guardMutation: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
       return c.json({ error: 'Invalid or missing app passcode.' }, 401);
     }
   }
+  return null;
+}
 
-  return rateLimitByIp(mutationBuckets, 25)(c, next);
+const requireAppPasscode: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
+  const rejected = checkAppPasscode(c);
+  if (rejected) return rejected;
+  await next();
+};
+
+const guardRead = requireAppPasscode;
+const mutationRateLimit = rateLimitByIp(mutationBuckets, 25);
+
+const guardMutation: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
+  const rejected = checkAppPasscode(c);
+  if (rejected) return rejected;
+  return mutationRateLimit(c, next);
 };
 
 async function ensureStarterMembers(db: D1Database): Promise<void> {
@@ -502,7 +516,7 @@ app.get('/api/health', async (c) => {
   });
 });
 
-app.get('/api/members', async (c) => {
+app.get('/api/members', guardRead, async (c) => {
   await ensureStarterMembers(c.env.DB);
   const { results } = await c.env.DB.prepare(
     `SELECT
@@ -773,7 +787,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
   return c.json({ ok: true, seededMembers: demoMembers.length });
 });
 
-app.get('/api/members/:id/drops', async (c) => {
+app.get('/api/members/:id/drops', guardRead, async (c) => {
   const memberId = c.req.param('id');
   const member = await c.env.DB.prepare('SELECT id FROM members WHERE id = ?')
     .bind(memberId)
@@ -1132,7 +1146,7 @@ app.post('/api/members/:id/whisper/refresh', guardMutation, async (c) => {
   });
 });
 
-app.get('/api/members/:id/whisper/audio', async (c) => {
+app.get('/api/members/:id/whisper/audio', guardRead, async (c) => {
   const memberId = c.req.param('id');
   const row = await c.env.DB.prepare('SELECT audio_mp3 FROM whispers WHERE member_id = ?')
     .bind(memberId)
@@ -1467,7 +1481,7 @@ app.post('/api/members/:id/promises/resolve', guardMutation, async (c) => {
   });
 });
 
-app.get('/api/adda/latest', async (c) => {
+app.get('/api/adda/latest', guardRead, async (c) => {
   const row = await c.env.DB.prepare(
     'SELECT id, target_lang, title, segments_json, created_at FROM adda_episodes ORDER BY created_at DESC LIMIT 1',
   ).first<{
@@ -1623,7 +1637,7 @@ app.post('/api/adda/:episodeId/segment/:idx/prepare', guardMutation, async (c) =
   return c.json({ ok: true, idx, textNative, cached: false });
 });
 
-app.get('/api/adda/:episodeId/segment/:idx/audio', async (c) => {
+app.get('/api/adda/:episodeId/segment/:idx/audio', guardRead, async (c) => {
   const episodeId = c.req.param('episodeId').trim();
   const rawIdx = c.req.param('idx').trim();
   if (!/^\d+$/.test(rawIdx)) return c.json({ error: 'Invalid segment index.' }, 400);

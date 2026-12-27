@@ -78,19 +78,38 @@ const URGENCY_RANK: Record<string, number> = {
   can_wait: 1,
 };
 
+export function hasFreshCareState(member: {
+  lastCalledAt?: number | null;
+  careState?: Pick<CareStateSummary, 'updatedAt'> | null;
+}): boolean {
+  if (!member.careState) return false;
+  if (member.lastCalledAt !== null && member.lastCalledAt !== undefined) {
+    return member.careState.updatedAt >= member.lastCalledAt;
+  }
+  return true;
+}
+
 export function sortMembersByUrgency<
   T extends {
+    lastCalledAt?: number | null;
     daysSinceLastCall?: number | null;
-    careState?: Pick<CareStateSummary, 'urgencyChoice' | 'callNowProb'> | null;
+    careState?: (Pick<CareStateSummary, 'urgencyChoice' | 'callNowProb'> & { updatedAt?: number }) | null;
   },
 >(members: readonly T[]): T[] {
   return [...members].sort((a, b) => {
-    const rankA = a.careState?.urgencyChoice ? (URGENCY_RANK[a.careState.urgencyChoice] ?? 0) : 0;
-    const rankB = b.careState?.urgencyChoice ? (URGENCY_RANK[b.careState.urgencyChoice] ?? 0) : 0;
+    const freshA =
+      a.careState != null &&
+      (a.lastCalledAt == null || a.careState.updatedAt == null || a.careState.updatedAt >= a.lastCalledAt);
+    const freshB =
+      b.careState != null &&
+      (b.lastCalledAt == null || b.careState.updatedAt == null || b.careState.updatedAt >= b.lastCalledAt);
+
+    const rankA = freshA && a.careState?.urgencyChoice ? (URGENCY_RANK[a.careState.urgencyChoice] ?? 0) : 0;
+    const rankB = freshB && b.careState?.urgencyChoice ? (URGENCY_RANK[b.careState.urgencyChoice] ?? 0) : 0;
     if (rankB !== rankA) return rankB - rankA;
 
-    const probA = a.careState?.callNowProb ?? -1;
-    const probB = b.careState?.callNowProb ?? -1;
+    const probA = freshA ? (a.careState?.callNowProb ?? -1) : -1;
+    const probB = freshB ? (b.careState?.callNowProb ?? -1) : -1;
     if (probB !== probA) return probB - probA;
 
     const daysA = a.daysSinceLastCall ?? -1;

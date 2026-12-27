@@ -8,6 +8,7 @@ import {
   generateAddaEpisode,
   prepareAddaSegment,
 } from '../lib/api';
+import { loadProtectedAudioUrl } from '../lib/audio';
 
 interface AddaPanelProps {
   passcode: string;
@@ -26,21 +27,36 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const revokeAudioRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     let active = true;
-    fetchLatestAdda()
+    setLoading(true);
+    setError(null);
+    fetchLatestAdda(passcode)
       .then((ep) => {
         if (active) setEpisode(ep);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Failed to load Sunday Adda.');
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 401) {
+          onAuthError(err);
+          setError('Enter the circle passcode above to view Sunday Adda.');
+        } else {
+          setError(err instanceof Error ? err.message : 'Failed to load Sunday Adda.');
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
       });
     return () => {
       active = false;
+    };
+  }, [passcode]);
+
+  useEffect(() => {
+    return () => {
+      revokeAudioRef.current();
     };
   }, []);
 
@@ -105,24 +121,32 @@ export function AddaPanel({ passcode, onAuthError }: AddaPanelProps) {
     const ready = await ensureSegmentPrepared(episode, idx);
     if (!ready) return;
 
-    setActiveIdx(idx);
     const el = audioRef.current;
     if (!el) return;
 
-    const url = addaSegmentAudioUrl(episode.id, idx);
-    if (el.src !== new URL(url, window.location.origin).href) {
-      el.src = url;
-    }
-    if (el.readyState >= 1) el.currentTime = 0;
+    try {
+      const loaded = await loadProtectedAudioUrl(
+        addaSegmentAudioUrl(episode.id, idx),
+        passcode,
+      );
+      revokeAudioRef.current();
+      revokeAudioRef.current = loaded.revoke;
 
-    if (alreadyReady) {
+      setActiveIdx(idx);
+      if (el.src !== loaded.url) {
+        el.src = loaded.url;
+      }
+      if (el.readyState >= 1) el.currentTime = 0;
+
       void el.play().catch(() => {
-        setAudioNotice('Tap Play on the audio player above to listen to this segment.');
+        setAudioNotice(
+          alreadyReady
+            ? 'Tap Play on the audio player above to listen to this segment.'
+            : 'Segment audio is ready — tap Play above to listen.',
+        );
       });
-    } else {
-      void el.play().catch(() => {
-        setAudioNotice('Segment audio is ready — tap Play above to listen.');
-      });
+    } catch (err) {
+      handleError(err);
     }
   }
 

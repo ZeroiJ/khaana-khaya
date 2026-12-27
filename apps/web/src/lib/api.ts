@@ -85,6 +85,10 @@ function apiUrl(path: string): string {
   return `${API_BASE}${path}`;
 }
 
+function authHeaders(passcode?: string): Record<string, string> {
+  return passcode ? { 'X-App-Passcode': passcode } : {};
+}
+
 async function parseJson<T>(res: Response): Promise<T> {
   const payload = (await res.json().catch(() => null)) as ({ error?: string } & T) | null;
   if (!res.ok) {
@@ -94,12 +98,9 @@ async function parseJson<T>(res: Response): Promise<T> {
 }
 
 async function postJson<T>(path: string, body: unknown, passcode: string): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (passcode) headers['X-App-Passcode'] = passcode;
-
   const res = await fetch(apiUrl(path), {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json', ...authHeaders(passcode) },
     body: JSON.stringify(body),
   });
   return parseJson<T>(res);
@@ -118,10 +119,7 @@ async function postAudioForm<T>(
     form.append(key, value);
   }
 
-  const headers: Record<string, string> = {};
-  if (passcode) headers['X-App-Passcode'] = passcode;
-
-  const res = await fetch(apiUrl(path), { method: 'POST', headers, body: form });
+  const res = await fetch(apiUrl(path), { method: 'POST', headers: authHeaders(passcode), body: form });
   return parseJson<T>(res);
 }
 
@@ -130,8 +128,8 @@ export async function fetchHealth(): Promise<{ ok: boolean; passcodeRequired: bo
   return parseJson(res);
 }
 
-export async function fetchMembers(): Promise<Member[]> {
-  const res = await fetch(apiUrl('/api/members'));
+export async function fetchMembers(passcode = ''): Promise<Member[]> {
+  const res = await fetch(apiUrl('/api/members'), { headers: authHeaders(passcode) });
   const data = await parseJson<{ members: Member[] }>(res);
   return data.members;
 }
@@ -148,8 +146,10 @@ export async function seedDemoFamily(passcode: string): Promise<void> {
   await postJson<{ ok: boolean }>('/api/demo/seed', {}, passcode);
 }
 
-export async function fetchMemberDrops(memberId: string): Promise<SavedDrop[]> {
-  const res = await fetch(apiUrl(`/api/members/${encodeURIComponent(memberId)}/drops`));
+export async function fetchMemberDrops(memberId: string, passcode = ''): Promise<SavedDrop[]> {
+  const res = await fetch(apiUrl(`/api/members/${encodeURIComponent(memberId)}/drops`), {
+    headers: authHeaders(passcode),
+  });
   const data = await parseJson<{ drops: SavedDrop[] }>(res);
   return data.drops;
 }
@@ -280,8 +280,8 @@ export async function resolveMemberPromise(
   return data.careState;
 }
 
-export async function fetchLatestAdda(): Promise<AddaEpisode | null> {
-  const res = await fetch(apiUrl('/api/adda/latest'));
+export async function fetchLatestAdda(passcode = ''): Promise<AddaEpisode | null> {
+  const res = await fetch(apiUrl('/api/adda/latest'), { headers: authHeaders(passcode) });
   const data = await parseJson<{ episode: AddaEpisode | null }>(res);
   return data.episode;
 }

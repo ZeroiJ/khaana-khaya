@@ -1,3 +1,5 @@
+import { ApiError } from './api';
+
 const MIME_CANDIDATES: ReadonlyArray<{ mime: string; ext: string }> = [
   { mime: 'audio/webm;codecs=opus', ext: 'clip.webm' },
   { mime: 'audio/webm', ext: 'clip.webm' },
@@ -37,4 +39,34 @@ export function describeMicError(err: unknown): string {
     return 'Microphone is busy in another app. Close it and try again.';
   }
   return err instanceof Error ? err.message : 'Could not start recording.';
+}
+
+/**
+ * Loads MP3 audio with `X-App-Passcode` header into a revocable Object URL so
+ * passcodes never appear in `<audio src>` query strings.
+ */
+export async function loadProtectedAudioUrl(
+  url: string,
+  passcode: string,
+  signal?: AbortSignal,
+): Promise<{ url: string; revoke: () => void }> {
+  if (!passcode) {
+    return { url, revoke: () => {} };
+  }
+
+  const res = await fetch(url, {
+    headers: { 'X-App-Passcode': passcode },
+    signal,
+  });
+  if (!res.ok) {
+    const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new ApiError(res.status, payload?.error || `Audio request failed (${res.status})`);
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  return {
+    url: objectUrl,
+    revoke: () => URL.revokeObjectURL(objectUrl),
+  };
 }

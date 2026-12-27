@@ -5,13 +5,34 @@
 
 A mobile-first PWA that cures the 45-second *"Khaana khaya? Haan."* freeze on family calls without ever making you read a screen mid-call. Capture `<=25s` voice drops during your day, triage who needs a call with **Sarvam Prism**, listen to a pre-cached 10-second whisper before dialing, send 1-tap **Chai Spark** questions to elders, and play a weekly **Sunday Adda** family radio recap.
 
-**Current Status (Feature Freeze · Days 1–4 Complete):** Core Wingman (`VoiceRecorder`, `CallSessionBar`, pre-cached whispers, Chai Sparks, Sarvam Prism Family Radar, promise tracking) and Sunday Adda weekly audio recap are implemented end-to-end. Verified across Hindi/Hinglish (`hi-IN`), Marathi (`mr-IN`), and English (`en-IN`), with all 11 Sarvam languages wired via `@khaana/shared`.
+**Current Status (Feature Freeze · v0.4.1):** Core Wingman (`VoiceRecorder`, `WhisperScreen`, `CallSessionBar`, pre-cached whispers, Chai Sparks, Sarvam Prism Orbiting Radar, promise tracking) and Sunday Adda weekly audio recap are implemented end-to-end with passcode-protected circle reads/audio and calm language-matched voices (`17/17` tests passing). Verified across Hindi/Hinglish (`hi-IN`), Marathi (`mr-IN`), and English (`en-IN`), with all 11 Sarvam languages wired via `@khaana/shared`.
+
+## How It Works (User Flow)
+
+```mermaid
+flowchart TD
+    Start["You open Khaana Khaya?"] --> Tabs{"3 Core Flows"}
+
+    Tabs -->|"1. Calls (Wingman)"| Calls["See Who to Call Next (Family Radar)"]
+    Calls --> Whisper["Tap Call -> Hear 10s Calm Whisper"]
+    Whisper --> Dial["Tap Dial -> Talk on Phone"]
+    Dial --> Debrief["Quick 25s Debrief After Hanging Up (Saved as text only)"]
+    Debrief --> NextCall["Next Call Whisper & Radar Get Smarter"]
+
+    Tabs -->|"2. Contacts & Notes"| Contacts["Family Directory (+ Add Contact, Language, Notes)"]
+    Contacts --> Note["Record 25s Voice Note Anytime (Saved as text only)"]
+    Note --> NextCall
+
+    Tabs -->|"3. Chai Spark & Podcast"| Spark["Send 1-Tap Question Link to Maa or Dadi"]
+    Spark --> Elder["Elder opens WhatsApp link & sends 25s voice reply"]
+    Elder --> Adda["Sunday Adda: Play Weekly Family Podcast"]
+```
 
 ## Architecture
 
 - `packages/shared/src/languages.ts` — Single source of truth for all 11 Sarvam languages (`hi-IN`, `en-IN`, `mr-IN`, `ta-IN`, `bn-IN`, `gu-IN`, `kn-IN`, `ml-IN`, `od-IN`, `pa-IN`, `te-IN`), Odia API mapper (`or-IN` for `dictate`/`realtime_stt`, `od-IN` for `stt_rest`/`tts`/`translate`/`cloning`), `daysSinceLastCall`, and `sortMembersByUrgency`.
-- `apps/api/` — Cloudflare Workers + Hono (TypeScript) + Cloudflare D1 (`members`, `voice_drops`, `sparks`, `whispers`, `care_states`, `call_sessions`, `adda_episodes`, `adda_segments`), passcode + per-IP rate limiting, and `206` `Range` MP3 streaming (`serveMp3WithRange`).
-- `apps/web/` — React + Vite + Tailwind CSS v4 + `vite-plugin-pwa` deployed to Cloudflare Pages (`khaana-khaya`), with three tabs (`Wingman`, `Family Radar`, `Sunday Adda`), `/spark/:token` elder reply view, and cross-browser 25s `MediaRecorder` (`audio/webm;codecs=opus` on Chrome/Android, `audio/mp4` / `audio/aac` on iPhone Safari).
+- `apps/api/` — Cloudflare Workers + Hono (TypeScript) + Cloudflare D1 (`members`, `voice_drops`, `sparks`, `whispers`, `care_states`, `call_sessions`, `adda_episodes`, `adda_segments`), `APP_PASSCODE` header guard across read/write circle endpoints & MP3 streams (while `/api/health` and link-scoped `/spark/:token` elder routes stay public with IP rate limits + atomic single-reply locks), and `206` `Range` MP3 streaming (`serveMp3WithRange`).
+- `apps/web/` — React + Vite + Tailwind CSS v4 + `vite-plugin-pwa` deployed to Cloudflare Pages (`khaana-khaya`), featuring an 11-language hero opening, full-screen warm-dark `WhisperScreen` with word-by-word highlight, interactive Orbiting `RadarPanel`, `AddaPanel`, `/spark/:token` elder reply view, and cross-browser 25s `MediaRecorder` (`audio/webm;codecs=opus` on Chrome/Android, `audio/mp4` / `audio/aac` on iPhone Safari).
 
 ## Sarvam AI Products Used (6 Endpoints)
 
@@ -22,7 +43,7 @@ A mobile-first PWA that cures the 45-second *"Khaana khaya? Haan."* freeze on fa
 | Translation | `POST /translate` (`mayura:v1`, `modern-colloquial`) | Canonical English drops, Spark prompts, whispers & Adda localization (`<=1000` chars) |
 | Conversational Reasoning | `POST /v2/chat/completions` (`sarvam-105b-conversations`) | Timeless whispers, Chai Spark questions, verbatim care extraction & Adda scripts |
 | System-1 Triage Scoring | `POST /v2/systemone` (`sarvam-prism`) | Sub-second urgency (`today` / `this_week` / `can_wait`), `call_now` probability & tone |
-| Voice Synthesis | `POST /text-to-speech/stream` (`bulbul:v4-flash`, `mp3`) | Raw binary MP3 stream cached directly in D1 (`whispers`, `sparks`, `adda_segments`) |
+| Voice Synthesis | `POST /text-to-speech/stream` (`bulbul:v4-flash`, `mp3`) | Calm language-matched conversational voices (`temperature: 0.25`, `pace: 0.98`) cached in D1 |
 
 ## Local Development
 

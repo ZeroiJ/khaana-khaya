@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   daysSinceLastCall,
   getLanguageCode,
+  hasFreshCareState,
   isSupportedLanguageCode,
   SARVAM_LANGUAGES,
   sortMembersByUrgency,
@@ -53,5 +54,30 @@ test('sortMembersByUrgency ranks today > this_week > can_wait > unscored with ti
   assert.deepEqual(
     sorted.map((m) => m.id),
     ['today-high', 'today-low', 'week', 'wait', 'unscored'],
+  );
+});
+
+test('hasFreshCareState ignores stale pre-call Prism urgency after a call is logged', () => {
+  const staleMember = {
+    id: 'called-recently',
+    lastCalledAt: 2_000,
+    daysSinceLastCall: 0,
+    careState: { urgencyChoice: 'today' as const, callNowProb: 0.95, updatedAt: 1_000 },
+  };
+  const freshMember = {
+    id: 'fresh-week',
+    lastCalledAt: 1_000,
+    daysSinceLastCall: 4,
+    careState: { urgencyChoice: 'this_week' as const, callNowProb: 0.7, updatedAt: 2_500 },
+  };
+
+  assert.equal(hasFreshCareState(staleMember), false);
+  assert.equal(hasFreshCareState(freshMember), true);
+  assert.equal(hasFreshCareState({ lastCalledAt: null, careState: null }), false);
+
+  const ranked = sortMembersByUrgency([staleMember, freshMember]);
+  assert.deepEqual(
+    ranked.map((m) => m.id),
+    ['fresh-week', 'called-recently'],
   );
 });
