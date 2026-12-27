@@ -137,6 +137,7 @@ interface CallSessionBarProps {
   cueDrops: SavedDrop[];
   hideDialButton?: boolean;
   dialed?: boolean;
+  autoStartCompanion?: boolean;
   onSkipWhisper: () => void;
   onCallEnded: (result: EndCallResult) => void;
   onCancel: () => void;
@@ -153,6 +154,7 @@ export function CallSessionBar({
   cueDrops,
   hideDialButton = false,
   dialed = false,
+  autoStartCompanion = false,
   onSkipWhisper,
   onCallEnded,
   onCancel,
@@ -170,8 +172,11 @@ export function CallSessionBar({
 
   const [isListening, setIsListening] = useState(false);
   const [activeStream, setActiveStream] = useState<MediaStream | null>(null);
-  const [earbudWhisper, setEarbudWhisper] = useState(false);
+  const [earbudWhisper, setEarbudWhisper] = useState(
+    () => Boolean(autoStartCompanion && cueDrops.length > 0),
+  );
   const [lastWhisperedCue, setLastWhisperedCue] = useState<string | null>(null);
+  const [cueAudioBlocked, setCueAudioBlocked] = useState(false);
   const [segmentElapsedMs, setSegmentElapsedMs] = useState(0);
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -185,6 +190,8 @@ export function CallSessionBar({
   const [isEnding, setIsEnding] = useState(false);
 
   const streamRef = useRef<MediaStream | null>(null);
+  const cueAudioRef = useRef<HTMLAudioElement | null>(null);
+  const companionTriggeredRef = useRef(false);
   const cueDropsRef = useRef(cueDrops);
   cueDropsRef.current = cueDrops;
   const authRef = useRef(auth);
@@ -518,19 +525,8 @@ export function CallSessionBar({
     }, SEGMENT_MS);
   }
 
-  async function toggleLiveListen() {
-    if (isListening) {
-      manualStopRef.current = true;
-      wantContinueRef.current = false;
-      clearSegmentTimers();
-      if (recorderRef.current?.state === 'recording') {
-        recorderRef.current.stop();
-      } else {
-        releaseStream();
-      }
-      return;
-    }
-
+  const startLiveListen = useCallback(async () => {
+    if (listeningRef.current) return;
     setMicNotice(null);
     setSyncError(null);
     consecutive422Ref.current = 0;
@@ -561,11 +557,37 @@ export function CallSessionBar({
       releaseStream();
       setMicNotice(describeMicError(err));
     }
+  }, [handleMicStolen, markCalled]);
+
+  async function toggleLiveListen() {
+    if (isListening) {
+      manualStopRef.current = true;
+      wantContinueRef.current = false;
+      clearSegmentTimers();
+      if (recorderRef.current?.state === 'recording') {
+        recorderRef.current.stop();
+      } else {
+        releaseStream();
+      }
+      return;
+    }
+    await startLiveListen();
   }
+
+  useEffect(() => {
+    if (!autoStartCompanion || stage !== 'ready' || companionTriggeredRef.current) return;
+    companionTriggeredRef.current = true;
+    if (cueDropsRef.current.length > 0) {
+      setEarbudWhisper(true);
+    }
+    void startLiveListen();
+  }, [autoStartCompanion, stage, startLiveListen]);
 
   useEffect(() => {
     if (!earbudWhisper || !isListening || !activeStream || cueDrops.length === 0) {
       setLastWhisperedCue(null);
+      setCueAudioBlocked(false);
+      cueAudioRef.current = null;
       return;
     }
 
@@ -583,6 +605,7 @@ export function CallSessionBar({
 
     const cueAudio = new Audio();
     cueAudio.volume = 0.35;
+    cueAudioRef.current = cueAudio;
 
     let ctx: AudioContext | null = null;
     let intervalId: number | null = null;
@@ -645,7 +668,14 @@ export function CallSessionBar({
                   cueAudio.src = loaded.url;
                   cueAudio.volume = 0.35;
                   setLastWhisperedCue(chosen.cleanText || chosen.rawTranscript);
-                  void cueAudio.play().catch(() => {});
+                  void cueAudio
+                    .play()
+                    .then(() => {
+                      if (!closed) setCueAudioBlocked(false);
+                    })
+                    .catch(() => {
+                      if (!closed) setCueAudioBlocked(true);
+                    });
                 })
                 .catch(() => {})
                 .finally(() => {
@@ -665,6 +695,7 @@ export function CallSessionBar({
       closed = true;
       if (intervalId !== null) window.clearInterval(intervalId);
       cueAudio.pause();
+      cueAudioRef.current = null;
       revokeCurrent();
       if (ctx) void ctx.close().catch(() => {});
     };
@@ -841,6 +872,22 @@ export function CallSessionBar({
                 {lastWhisperedCue && earbudWhisper && (
                   <span className="mt-1 block text-[11px] font-medium text-[#B85D19]">
                     Last whispered: “{lastWhisperedCue}”
+                    {cueAudioBlocked && (
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          void cueAudioRef.current
+                            ?.play()
+                            .then(() => setCueAudioBlocked(false))
+                            .catch(() => {});
+                        }}
+                        className="ml-2 underline"
+                      >
+                        Tap to unlock audio
+                      </button>
+                    )}
                   </span>
                 )}
               </span>

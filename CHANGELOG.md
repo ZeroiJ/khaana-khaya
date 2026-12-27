@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3] - 2026-12-27 (1-Tap Companion Call Auto-Listen & Pause Whisper)
+
+### Added & Changed
+- **Companion Call Flow (`apps/web/src/components/CallSessionBar.tsx`, `apps/web/src/App.tsx`):**
+  - Added `autoStartCompanion?: boolean` to `CallSessionBar` to automatically turn on **🎧 Earbud Pause Whisper** (when saved cues exist) and launch continuous 20s speakerphone/laptop call capture in one tap, with clean UI unlock if browser autoplay blocks the first pause whisper.
+  - Added secondary **`💻 Companion Call (Auto-Listen + In-Call Whisper)`** button under **`📞 Call [Name]`** while keeping the existing single-phone `WhisperScreen` → `Dial` → Debrief flow untouched.
+
 ## [0.5.2] - 2026-12-27 (Edit Contact + DeepSeek Audit Fixes + PR #2 Polish Merge)
 
 ### Added & Changed

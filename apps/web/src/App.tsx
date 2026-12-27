@@ -155,6 +155,7 @@ function HomeApp() {
   const [activeCall, setActiveCall] = useState<{
     session: CallSession;
     stage: 'listening' | 'ready';
+    autoStartCompanion?: boolean;
   } | null>(null);
   const [whisperScreenOpen, setWhisperScreenOpen] = useState(false);
   const [startingCall, setStartingCall] = useState(false);
@@ -725,6 +726,34 @@ function HomeApp() {
     }
   }
 
+  async function handleStartCompanionCall() {
+    if (!selectedMember || startingCall) return;
+    setActionError(null);
+    setPostCallNotice(null);
+    setWhisperScreenOpen(false);
+
+    const existingSession =
+      activeCall?.session.memberId === selectedMember.id ? activeCall.session : null;
+    if (existingSession) {
+      setActiveCall({
+        session: existingSession,
+        stage: 'ready',
+        autoStartCompanion: true,
+      });
+      return;
+    }
+
+    setStartingCall(true);
+    try {
+      const session = await startCallSession(selectedMember.id, auth);
+      setActiveCall({ session, stage: 'ready', autoStartCompanion: true });
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setStartingCall(false);
+    }
+  }
+
   function handleCallCancelled() {
     setActiveCall(null);
     setWhisperScreenOpen(false);
@@ -1110,14 +1139,24 @@ function HomeApp() {
                     </div>
 
                     {activeCall?.session.memberId !== selectedMember.id && (
-                      <button
-                        type="button"
-                        disabled={startingCall}
-                        onClick={handleStartCallFlow}
-                        className="w-full rounded-xl bg-[#2E6F40] px-4 py-3.5 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60"
-                      >
-                        {startingCall ? 'Starting Call...' : `📞 Call ${selectedMember.name}`}
-                      </button>
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          disabled={startingCall}
+                          onClick={handleStartCallFlow}
+                          className="w-full rounded-xl bg-[#2E6F40] px-4 py-3.5 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-60"
+                        >
+                          {startingCall ? 'Starting Call...' : `📞 Call ${selectedMember.name}`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={startingCall}
+                          onClick={() => void handleStartCompanionCall()}
+                          className="w-full rounded-xl border border-[#2E6F40]/35 bg-[#F2F9F4] px-4 py-2.5 text-xs font-semibold text-[#2E6F40] transition hover:bg-[#E7F4EB] disabled:opacity-60"
+                        >
+                          💻 Companion Call (Auto-Listen + In-Call Whisper)
+                        </button>
+                      </div>
                     )}
 
                     {postCallNotice && (
@@ -1181,6 +1220,7 @@ function HomeApp() {
                           speechLang={speechLang}
                           auth={auth}
                           cueDrops={recentDrops}
+                          autoStartCompanion={activeCall.autoStartCompanion}
                           onSkipWhisper={() => {}}
                           onCallEnded={handleCallEnded}
                           onCancel={handleCallCancelled}
