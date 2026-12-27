@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchSpark, sparkAudioUrl, type SparkDetails, submitSparkReply } from '../lib/api';
+import { sparkTextFor } from '../lib/sparkText';
 import { VoiceRecorder, type RecordedClip } from './VoiceRecorder';
 
 interface SparkReplyViewProps {
@@ -13,6 +14,7 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
   const [submitting, setSubmitting] = useState(false);
   const [sentReplyText, setSentReplyText] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const text = sparkTextFor(spark?.language);
 
   useEffect(() => {
     let active = true;
@@ -37,11 +39,12 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
   async function handlePlayQuestion() {
     const el = audioRef.current;
     if (!el) return;
+    setError(null);
     try {
       if (el.ended) el.currentTime = 0;
       await el.play();
     } catch {
-      setError('Tap the audio Play button below to listen.');
+      setError(text.tryAgain);
     }
   }
 
@@ -54,7 +57,8 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
       setSpark((prev) => (prev ? { ...prev, status: 'answered' } : prev));
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not send reply.');
+      console.warn('Spark reply failed', err);
+      setError(text.tryAgain);
       return false;
     } finally {
       setSubmitting(false);
@@ -63,10 +67,9 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
 
   return (
     <div className="min-h-screen bg-[#FAF6EE] px-4 py-8 text-[#1F1A14]">
-      <main className="mx-auto max-w-md space-y-5">
+      <main lang={spark?.language} className="mx-auto max-w-md space-y-5">
         <header className="text-center">
           <h1 className="text-2xl font-bold tracking-tight">Khaana Khaya?</h1>
-          <p className="mt-1 text-sm text-[#6B5E4C]">Chai Spark · Voice Question</p>
         </header>
 
         {loading && (
@@ -83,15 +86,13 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
 
         {spark && spark.status === 'answered' && (
           <section className="space-y-3 rounded-2xl border border-[#2E6F40]/30 bg-white p-6 text-center">
-            <p className="inline-block rounded-full bg-[#F2F9F4] px-3 py-1 text-xs font-semibold text-[#2E6F40]">
-              Reply Saved
+            <p aria-hidden="true" className="text-6xl">
+              ☕
             </p>
-            <h2 className="text-xl font-bold text-[#1F1A14]">Thank you! Reply sent.</h2>
-            <p className="text-sm text-[#6B5E4C]">
-              Your voice note has been shared with your family for {spark.memberName}.
-            </p>
+            <h2 className="text-3xl font-bold text-[#1F1A14]">{text.thanks}</h2>
+            <p className="text-lg leading-relaxed text-[#4A3F32]">{text.thanksDetail}</p>
             {sentReplyText && (
-              <p className="rounded-xl bg-[#FAF6EE] p-3 text-sm text-[#3B3227]">"{sentReplyText}"</p>
+              <p className="rounded-xl bg-[#FAF6EE] p-3 text-base text-[#3B3227]">“{sentReplyText}”</p>
             )}
           </section>
         )}
@@ -99,9 +100,7 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
         {spark && spark.status !== 'answered' && (
           <section className="space-y-5 rounded-2xl border border-[#E8DEC8] bg-white p-5">
             <div className="space-y-2">
-              <p className="text-xs font-semibold uppercase tracking-wide text-[#B85D19]">
-                A question for {spark.memberName}
-              </p>
+              <p className="text-base font-semibold text-[#B85D19]">{text.heading}</p>
               <h2 className="text-2xl font-bold leading-snug text-[#1F1A14]">
                 {spark.questionNative}
               </h2>
@@ -110,35 +109,29 @@ export function SparkReplyView({ token }: SparkReplyViewProps) {
               )}
             </div>
 
-            <div className="space-y-2.5 rounded-xl bg-[#FAF6EE] p-3.5">
+            <div>
               <button
                 type="button"
                 onClick={handlePlayQuestion}
-                className="w-full rounded-xl bg-[#1F1A14] px-4 py-3 text-base font-semibold text-white transition active:scale-[0.99]"
+                className="w-full rounded-xl bg-[#1F1A14] px-4 py-4 text-lg font-semibold text-white transition active:scale-[0.99]"
               >
-                Listen to Question
+                ▶ {text.listen}
               </button>
-              <audio
-                ref={audioRef}
-                controls
-                playsInline
-                preload="metadata"
-                src={sparkAudioUrl(token)}
-                className="w-full"
-              />
+              <audio ref={audioRef} playsInline preload="auto" src={sparkAudioUrl(token)} />
             </div>
 
-            <div className="space-y-2 border-t border-[#E8DEC8] pt-4">
-              <p className="text-sm font-medium text-[#4A3F32]">
-                Tap below to record a quick reply (up to 25s):
-              </p>
-              <VoiceRecorder isSaving={submitting} onSave={handleReplySave} />
-            </div>
+            <VoiceRecorder
+              isSaving={submitting}
+              buttonLabel={`🎙️ ${text.record}`}
+              saveLabel={text.send}
+              text={text}
+              onSave={handleReplySave}
+            />
 
             {error && (
               <p
                 role="alert"
-                className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs text-[#9B291B]"
+                className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-base text-[#9B291B]"
               >
                 {error}
               </p>
