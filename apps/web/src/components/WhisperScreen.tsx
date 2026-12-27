@@ -173,7 +173,7 @@ export function WhisperScreen({
                 <span className="text-xs font-semibold text-[#F7C873]">
                   {tapToPlay ? 'Tap to Play' : 'Listening'}
                 </span>
-                <span className="mt-1 text-[11px] text-[#FAF6EE]/70">{member.name}</span>
+                <span className="mt-1 text-xs text-[#FAF6EE]/70">{member.name}</span>
               </button>
             </div>
 
@@ -220,7 +220,7 @@ export function WhisperScreen({
               >
                 <span className="text-2xl">📞</span>
                 <span className="mt-1 text-base font-bold">Dial {member.name}</span>
-                <span className="mt-0.5 text-[11px] text-white/80">{member.phoneNumber}</span>
+                <span className="mt-0.5 text-xs text-white/80">{member.phoneNumber}</span>
               </a>
 
               <button

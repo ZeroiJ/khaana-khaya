@@ -111,11 +111,11 @@ export function RadarPanel({
       <div className="rounded-2xl border border-[#E8DEC8] bg-white p-4">
         <div className="mb-3 flex items-center justify-between text-xs text-[#6B5E4C]">
           <span className="font-semibold text-[#1F1A14]">Family Orbit</span>
-          <span>Closer = spoken recently · Outer = check in</span>
+          <span>Further out = time to call</span>
         </div>
 
         <div
-          className="relative mx-auto aspect-square w-full max-w-[330px] overflow-hidden rounded-full border border-[#E8DEC8]"
+          className="relative mx-auto aspect-square w-full max-w-[290px] rounded-full border border-[#E8DEC8]"
           style={{
             background:
               'radial-gradient(circle, rgba(250,246,238,0.4) 0%, rgba(250,246,238,0.95) 75%)',
@@ -153,10 +153,10 @@ export function RadarPanel({
                   meta.ringClass
                 } ${selectedId === member.id ? 'ring-2 ring-[#1F1A14] ring-offset-2 ring-offset-[#FAF6EE]' : ''}`}
               >
-                <span className="block max-w-[72px] truncate text-[11px] font-semibold leading-tight">
+                <span className="block max-w-[64px] truncate text-xs font-semibold leading-tight">
                   {member.name}
                 </span>
-                <span className="block text-[9px] font-medium opacity-80">{dayTag}</span>
+                <span className="block text-xs font-medium opacity-80">{dayTag}</span>
               </button>
             );
           })}
@@ -186,12 +186,12 @@ export function RadarPanel({
               </div>
               <div className="flex flex-col items-end gap-1">
                 <span
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${meta.pillClass}`}
+                  className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${meta.pillClass}`}
                 >
                   {meta.label}
                   {probPct ? ` · ${probPct}` : ''}
                 </span>
-                {tone && <span className="text-[11px] text-[#6B5E4C]">Tone: {tone}</span>}
+                {tone && <span className="text-xs text-[#6B5E4C]">Tone: {tone}</span>}
               </div>
             </div>
 
@@ -201,7 +201,7 @@ export function RadarPanel({
                 {cs.quotedHealthEnglish && (
                   <p className="text-xs text-[#6B5E4C]">(Translated) {cs.quotedHealthEnglish}</p>
                 )}
-                <p className="text-[10px] text-[#8A7963]">
+                <p className="text-xs text-[#8A7963]">
                   From family note — not medical advice.
                 </p>
               </div>
@@ -221,7 +221,7 @@ export function RadarPanel({
                         type="button"
                         disabled={resolvingKey !== null}
                         onClick={() => onResolvePromise(member.id, idx)}
-                        className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                        className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
                       >
                         {resolvingKey === key ? '...' : 'Done'}
                       </button>

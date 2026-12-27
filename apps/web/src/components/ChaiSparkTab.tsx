@@ -80,6 +80,85 @@ export function ChaiSparkTab({
 
   return (
     <section aria-label="Chai Spark Groups and Sunday Adda" className="space-y-4">
+      {members.length > 0 && (
+        <div className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
+          <div>
+            <h2 className="text-base font-semibold text-[#1F1A14]">Ask one person</h2>
+            <p className="mt-0.5 text-xs text-[#6B5E4C]">
+              Send a voice question. Their reply becomes a note for your next call.
+            </p>
+          </div>
+
+          <form onSubmit={handleCreateSpark} className="space-y-2">
+            <select
+              aria-label="Contact for 1-on-1 Chai Spark"
+              value={effectiveSparkMemberId}
+              onChange={(e) => {
+                setSparkMemberId(e.target.value);
+                setCreatedSpark(null);
+              }}
+              className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs text-[#1F1A14] outline-none focus:border-[#B85D19]"
+            >
+              {members.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} ({m.relation} · {m.preferredLanguage})
+                </option>
+              ))}
+            </select>
+            <input
+              value={customQuestion}
+              onChange={(e) => setCustomQuestion(e.target.value)}
+              placeholder="Optional custom question (leave blank to auto-craft)"
+              maxLength={280}
+              className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
+            />
+            <button
+              type="submit"
+              disabled={creatingSpark || !effectiveSparkMemberId}
+              className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+            >
+              {creatingSpark ? 'Creating Spark Audio...' : 'Generate 1-on-1 Spark Link'}
+            </button>
+          </form>
+
+          {error && (
+            <p
+              role="alert"
+              className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs text-[#9B291B]"
+            >
+              {error}
+            </p>
+          )}
+
+          {createdSpark && (
+            <div className="space-y-2 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3">
+              <p className="text-sm font-medium text-[#1F1A14]">{createdSpark.questionNative}</p>
+              {createdSpark.questionEnglish &&
+                createdSpark.questionEnglish !== createdSpark.questionNative && (
+                  <p className="text-xs text-[#6B5E4C]">{createdSpark.questionEnglish}</p>
+                )}
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void copyText(sparkShareUrl, () => setCopiedSpark(true))}
+                  className="flex-1 rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-xs font-semibold text-[#1F1A14]"
+                >
+                  {copiedSpark ? 'Copied!' : 'Copy Link'}
+                </button>
+                <a
+                  href={sparkWhatsappHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 rounded-lg bg-[#2E6F40] px-3 py-2 text-center text-xs font-semibold text-white"
+                >
+                  Share on WhatsApp
+                </a>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="space-y-3">
         <div className="flex items-center justify-between px-0.5">
           <h2 className="text-sm font-semibold text-[#1F1A14]">Chai Spark Groups</h2>
@@ -159,85 +238,6 @@ export function ChaiSparkTab({
           </div>
         )}
       </div>
-
-      {members.length > 0 && (
-        <div className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
-          <div>
-            <h2 className="text-base font-semibold text-[#1F1A14]">1-on-1 Chai Spark Prompt</h2>
-            <p className="mt-0.5 text-xs text-[#6B5E4C]">
-              Send an elder one warm voice question — their reply auto-refreshes their whisper.
-            </p>
-          </div>
-
-          <form onSubmit={handleCreateSpark} className="space-y-2">
-            <select
-              aria-label="Contact for 1-on-1 Chai Spark"
-              value={effectiveSparkMemberId}
-              onChange={(e) => {
-                setSparkMemberId(e.target.value);
-                setCreatedSpark(null);
-              }}
-              className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs text-[#1F1A14] outline-none focus:border-[#B85D19]"
-            >
-              {members.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name} ({m.relation} · {m.preferredLanguage})
-                </option>
-              ))}
-            </select>
-            <input
-              value={customQuestion}
-              onChange={(e) => setCustomQuestion(e.target.value)}
-              placeholder="Optional custom question (leave blank to auto-craft)"
-              maxLength={280}
-              className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs outline-none focus:border-[#B85D19]"
-            />
-            <button
-              type="submit"
-              disabled={creatingSpark || !effectiveSparkMemberId}
-              className="w-full rounded-xl bg-[#B85D19] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
-            >
-              {creatingSpark ? 'Creating Spark Audio...' : 'Generate 1-on-1 Spark Link'}
-            </button>
-          </form>
-
-          {error && (
-            <p
-              role="alert"
-              className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-3 py-2 text-xs text-[#9B291B]"
-            >
-              {error}
-            </p>
-          )}
-
-          {createdSpark && (
-            <div className="space-y-2 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3">
-              <p className="text-sm font-medium text-[#1F1A14]">{createdSpark.questionNative}</p>
-              {createdSpark.questionEnglish &&
-                createdSpark.questionEnglish !== createdSpark.questionNative && (
-                  <p className="text-xs text-[#6B5E4C]">{createdSpark.questionEnglish}</p>
-                )}
-              <div className="flex gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void copyText(sparkShareUrl, () => setCopiedSpark(true))}
-                  className="flex-1 rounded-lg border border-[#E8DEC8] bg-white px-3 py-2 text-xs font-semibold text-[#1F1A14]"
-                >
-                  {copiedSpark ? 'Copied!' : 'Copy Link'}
-                </button>
-                <a
-                  href={sparkWhatsappHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 rounded-lg bg-[#2E6F40] px-3 py-2 text-center text-xs font-semibold text-white"
-                >
-                  Share on WhatsApp
-                </a>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
 
       <AddaPanel auth={auth} groups={groups} onAuthError={onAuthError} />
     </section>

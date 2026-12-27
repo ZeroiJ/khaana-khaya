@@ -865,12 +865,12 @@ export function CallSessionBar({
               />
               <span className="text-xs leading-snug text-[#1F1A14]">
                 <span className="font-semibold">🎧 Earbud Pause Whisper</span>
-                <span className="block text-[11px] text-[#6B5E4C]">
+                <span className="block text-xs text-[#6B5E4C]">
                   Best on laptop/earbuds: gently speaks 1 random saved cue at low volume after
                   ~2.5s of silence
                 </span>
                 {lastWhisperedCue && earbudWhisper && (
-                  <span className="mt-1 block text-[11px] font-medium text-[#B85D19]">
+                  <span className="mt-1 block text-xs font-medium text-[#B85D19]">
                     Last whispered: “{lastWhisperedCue}”
                     {cueAudioBlocked && (
                       <button
@@ -924,20 +924,20 @@ export function CallSessionBar({
 
       {entries.length > 0 && (
         <div className="space-y-1.5 rounded-lg border border-[#E8DEC8] bg-white p-2.5">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-[#6B5E4C]">
+          <div className="flex items-center justify-between text-xs font-semibold text-[#6B5E4C]">
             <span>Live Call Log</span>
             {isSyncing && <span className="text-[#B85D19]">Transcribing chunk...</span>}
           </div>
           <ul className="max-h-36 space-y-1.5 overflow-y-auto">
             {entries.map((entry) => (
               <li key={entry.id} className="rounded bg-[#FAF6EE] px-2.5 py-1.5 text-xs text-[#1F1A14]">
-                <div className="flex items-center justify-between gap-2 text-[10px] text-[#6B5E4C]">
+                <div className="flex items-center justify-between gap-2 text-xs text-[#6B5E4C]">
                   <span>{entry.sourceLang}</span>
                   <span>{entry.synced ? 'Synced' : 'Pending'}</span>
                 </div>
                 <p className="mt-0.5">{entry.text}</p>
                 {entry.englishText && (
-                  <p className="mt-0.5 text-[11px] text-[#557A5F]">(Translated) {entry.englishText}</p>
+                  <p className="mt-0.5 text-xs text-[#557A5F]">(Translated) {entry.englishText}</p>
                 )}
               </li>
             ))}

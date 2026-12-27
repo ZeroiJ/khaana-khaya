@@ -31,7 +31,7 @@ interface VoiceRecorderProps {
 export function VoiceRecorder({
   disabled,
   isSaving,
-  buttonLabel = 'Tap to Record Voice Note (max 25s)',
+  buttonLabel = '🎙️ Record a note (25s)',
   saveLabel = 'Save Note',
   text,
   onSave,
