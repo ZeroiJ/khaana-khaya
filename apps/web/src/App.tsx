@@ -800,8 +800,12 @@ function HomeApp() {
     }, 2500);
   }
 
-  const highlightedLangs = SARVAM_LANGUAGES.filter((l) => l.highlighted);
-  const otherLangs = SARVAM_LANGUAGES.filter((l) => !l.highlighted);
+  // The selected person's own language always gets a button.
+  const memberLang = selectedMember?.preferredLanguage;
+  const highlightedLangs = SARVAM_LANGUAGES.filter(
+    (l) => l.highlighted || l.code === memberLang,
+  ).sort((a, b) => Number(b.code === memberLang) - Number(a.code === memberLang));
+  const otherLangs = SARVAM_LANGUAGES.filter((l) => !highlightedLangs.includes(l));
   const hero = HERO_PHRASES[heroIdx];
   const careState = selectedMember?.careState ?? null;
   const freshCare = selectedMember && hasFreshCareState(selectedMember) ? careState : null;
@@ -811,7 +815,7 @@ function HomeApp() {
   const cuesFull = recentDrops.length >= MAX_CUES;
 
   return (
-    <div className="min-h-screen bg-[#FAF6EE] px-4 py-6 text-[#1F1A14]">
+    <div className="min-h-screen bg-[#FAF6EE] px-4 pb-32 pt-6 text-[#1F1A14]">
       {whisperScreenOpen && selectedMember && selectedMember.hasWhisper && whisperPlayableUrl && (
         <WhisperScreen
           member={selectedMember}
@@ -859,14 +863,14 @@ function HomeApp() {
               <span className="truncate text-xs font-semibold text-[#1F1A14]">
                 {circleInfo.ownerName}
               </span>
-              <span className="shrink-0 rounded-full bg-[#FAF6EE] px-2 py-0.5 text-[11px] font-medium text-[#B85D19]">
+              <span className="shrink-0 rounded-full bg-[#FAF6EE] px-2 py-0.5 text-xs font-medium text-[#B85D19]">
                 {members.length}/{MAX_CONTACTS} contacts
               </span>
             </div>
             <button
               type="button"
               onClick={() => setShowAccountModal((v) => !v)}
-              className="shrink-0 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1 text-[11px] font-semibold text-[#4A3F32]"
+              className="shrink-0 rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1 text-xs font-semibold text-[#4A3F32]"
             >
               {showAccountModal ? 'Close' : 'Switch / Create Account'}
             </button>
@@ -915,7 +919,7 @@ function HomeApp() {
 
             {(passcodeRequired || passcode) && !circleKey && (
               <form onSubmit={handlePasscodeSave} className="space-y-1.5">
-                <label className="block text-[11px] font-medium text-[#6B5E4C]">
+                <label className="block text-xs font-medium text-[#6B5E4C]">
                   Demo Circle Passcode
                 </label>
                 <div className="flex gap-2">
@@ -937,7 +941,7 @@ function HomeApp() {
             )}
 
             <form onSubmit={handleCreateAccount} className="space-y-1.5">
-              <label className="block text-[11px] font-medium text-[#6B5E4C]">
+              <label className="block text-xs font-medium text-[#6B5E4C]">
                 Create Your Own Private Circle (up to 5 contacts, 2 groups)
               </label>
               <div className="flex gap-2">
@@ -960,7 +964,7 @@ function HomeApp() {
             </form>
 
             <form onSubmit={handleLoginAccount} className="space-y-1.5">
-              <label className="block text-[11px] font-medium text-[#6B5E4C]">
+              <label className="block text-xs font-medium text-[#6B5E4C]">
                 Or Sign In with Existing Creator Key
               </label>
               <div className="flex gap-2">
@@ -988,32 +992,6 @@ function HomeApp() {
             )}
           </section>
         )}
-
-        <nav
-          aria-label="Phone navigation"
-          className="grid grid-cols-3 gap-1 rounded-xl border border-[#E8DEC8] bg-white p-1"
-        >
-          {(
-            [
-              { id: 'calls', label: 'Calls' },
-              { id: 'contacts', label: 'Contacts' },
-              { id: 'spark', label: 'Chai Spark' },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id)}
-              className={`rounded-lg py-2 text-xs font-semibold transition ${
-                tab === item.id
-                  ? 'bg-[#1F1A14] text-white'
-                  : 'text-[#6B5E4C] hover:text-[#1F1A14]'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </nav>
 
         {loadError && (
           <div className="rounded-xl border border-[#C83E2B]/30 bg-[#FFF5F3] p-4 text-sm text-[#9B291B]">
@@ -1073,55 +1051,6 @@ function HomeApp() {
                   onSelectMember={(memberId) => selectMember(memberId)}
                 />
 
-                <section
-                  aria-label="Sorted call priority list"
-                  className="space-y-1.5 rounded-2xl border border-[#E8DEC8] bg-white p-3"
-                >
-                  <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-[#6B5E4C]">
-                    Tap Someone to Call Next
-                  </p>
-                  <div className="space-y-1.5">
-                    {sortedMembers.map((m) => {
-                      const selected = m.id === selectedId;
-                      const fresh = hasFreshCareState(m);
-                      const meta = urgencyMeta(fresh ? m.careState?.urgencyChoice : null);
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          onClick={() => selectMember(m.id)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition ${
-                            selected
-                              ? 'border-[#B85D19] bg-[#FFF8EE]'
-                              : 'border-[#E8DEC8] bg-[#FAF6EE]'
-                          }`}
-                        >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <span
-                              aria-hidden="true"
-                              className={`h-2.5 w-2.5 shrink-0 rounded-full ${meta.dotClass}`}
-                            />
-                            <div className="min-w-0">
-                              <p className="truncate text-sm font-semibold text-[#1F1A14]">
-                                {m.name}{' '}
-                                <span className="font-normal text-[#6B5E4C]">· {m.relation}</span>
-                              </p>
-                              <p className="text-[11px] text-[#6B5E4C]">
-                                {formatDaysLabel(m.daysSinceLastCall)}
-                              </p>
-                            </div>
-                          </div>
-                          <span
-                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${meta.pillClass}`}
-                          >
-                            {meta.label}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-
                 {selectedMember && (
                   <section className="space-y-3.5 rounded-2xl border border-[#E8DEC8] bg-white p-4">
                     <div className="flex items-start justify-between gap-2">
@@ -1179,7 +1108,7 @@ function HomeApp() {
                           <button
                             type="button"
                             onClick={() => setBlockedCallNote(null)}
-                            className="text-[11px] font-medium text-[#6B5E4C] underline"
+                            className="text-xs font-medium text-[#6B5E4C] underline"
                           >
                             Dismiss
                           </button>
@@ -1197,7 +1126,7 @@ function HomeApp() {
                                 type="button"
                                 disabled={replacingCueId !== null}
                                 onClick={() => void handleReplaceCueForDraft(cue.id)}
-                                className="shrink-0 rounded-md bg-[#B85D19] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                                className="shrink-0 rounded-md bg-[#B85D19] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
                               >
                                 {replacingCueId === cue.id
                                   ? 'Replacing...'
@@ -1246,7 +1175,7 @@ function HomeApp() {
                           </button>
                         </div>
                         {selectedMember.whisperText && (
-                          <p className="text-xs leading-relaxed text-[#4A3F32]">
+                          <p className="text-sm leading-relaxed text-[#4A3F32]">
                             {selectedMember.whisperText}
                           </p>
                         )}
@@ -1255,14 +1184,14 @@ function HomeApp() {
 
                     {recentDrops.length > 0 && (
                       <div className="space-y-1.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3">
-                        <p className="text-[11px] font-semibold text-[#6B5E4C]">
+                        <p className="text-xs font-semibold text-[#6B5E4C]">
                           Saved Cues for Next Call ({recentDrops.length}/{MAX_CUES})
                         </p>
                         <ul className="space-y-1">
                           {recentDrops.map((cue) => (
                             <li
                               key={cue.id}
-                              className="rounded-lg bg-white px-2.5 py-1.5 text-xs text-[#1F1A14]"
+                              className="rounded-lg bg-white px-2.5 py-1.5 text-sm text-[#1F1A14]"
                             >
                               {cue.rawTranscript || cue.cleanText}
                             </li>
@@ -1272,6 +1201,55 @@ function HomeApp() {
                     )}
                   </section>
                 )}
+
+                <section
+                  aria-label="Sorted call priority list"
+                  className="space-y-1.5 rounded-2xl border border-[#E8DEC8] bg-white p-3"
+                >
+                  <p className="px-1 text-xs font-semibold uppercase tracking-wide text-[#6B5E4C]">
+                    Everyone
+                  </p>
+                  <div className="space-y-1.5">
+                    {sortedMembers.map((m) => {
+                      const selected = m.id === selectedId;
+                      const fresh = hasFreshCareState(m);
+                      const meta = urgencyMeta(fresh ? m.careState?.urgencyChoice : null);
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => selectMember(m.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition ${
+                            selected
+                              ? 'border-[#B85D19] bg-[#FFF8EE]'
+                              : 'border-[#E8DEC8] bg-[#FAF6EE]'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              aria-hidden="true"
+                              className={`h-2.5 w-2.5 shrink-0 rounded-full ${meta.dotClass}`}
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-[#1F1A14]">
+                                {m.name}{' '}
+                                <span className="font-normal text-[#6B5E4C]">· {m.relation}</span>
+                              </p>
+                              <p className="text-xs text-[#6B5E4C]">
+                                {formatDaysLabel(m.daysSinceLastCall)}
+                              </p>
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-semibold ${meta.pillClass}`}
+                          >
+                            {meta.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
               </>
             )}
           </div>
@@ -1286,7 +1264,7 @@ function HomeApp() {
                     Contacts ({members.length} / {MAX_CONTACTS})
                   </h2>
                   <p className="text-xs text-[#6B5E4C]">
-                    Up to 5 close people · max 5 voice cues per person
+                    Up to 5 notes per person
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1294,22 +1272,19 @@ function HomeApp() {
                     type="button"
                     disabled={seedingDemo}
                     onClick={handleLoadDemo}
-                    className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1.5 text-xs font-medium text-[#B85D19] disabled:opacity-50"
+                    className="whitespace-nowrap rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2 text-xs font-medium text-[#B85D19] disabled:opacity-50"
                   >
                     {seedingDemo ? 'Seeding...' : 'Load Demo'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={contactsFull && !showAddForm}
-                    onClick={() => setShowAddForm((v) => !v)}
-                    className="rounded-lg bg-[#1F1A14] px-2.5 py-1.5 text-xs font-semibold text-white disabled:bg-[#CBBBA0] disabled:text-[#4A3F32]"
-                  >
-                    {showAddForm
-                      ? 'Close'
-                      : contactsFull
-                        ? '5 / 5 limit reached'
-                        : '+ Add Contact'}
-                  </button>
+                  {(!contactsFull || showAddForm) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAddForm((v) => !v)}
+                      className="whitespace-nowrap rounded-lg bg-[#1F1A14] px-3 py-2 text-xs font-semibold text-white"
+                    >
+                      {showAddForm ? 'Close' : '+ Add'}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1369,7 +1344,7 @@ function HomeApp() {
                 </form>
               )}
 
-              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              <div className="flex flex-wrap items-center gap-2">
                 {sortedMembers.map((m) => {
                   const selected = m.id === selectedId;
                   const meta = urgencyMeta(
@@ -1420,7 +1395,7 @@ function HomeApp() {
                         <button
                           type="button"
                           onClick={() => startEditMember(selectedMember)}
-                          className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1 text-[11px] font-medium text-[#4A3F32]"
+                          className="rounded-lg border border-[#E8DEC8] bg-[#FAF6EE] px-2.5 py-1 text-xs font-medium text-[#4A3F32]"
                         >
                           {editingMemberId === selectedMember.id ? 'Cancel Edit' : 'Edit'}
                         </button>
@@ -1428,9 +1403,9 @@ function HomeApp() {
                           type="button"
                           disabled={deletingMemberId === selectedMember.id}
                           onClick={() => void handleDeleteMember(selectedMember)}
-                          className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-2.5 py-1 text-[11px] font-medium text-[#9B291B] disabled:opacity-50"
+                          className="rounded-lg border border-[#C83E2B]/30 bg-[#FFF5F3] px-2.5 py-1 text-xs font-medium text-[#9B291B] disabled:opacity-50"
                         >
-                          {deletingMemberId === selectedMember.id ? 'Deleting...' : 'Delete Contact'}
+                          {deletingMemberId === selectedMember.id ? 'Deleting...' : 'Delete'}
                         </button>
                       </div>
                     </div>
@@ -1556,7 +1531,7 @@ function HomeApp() {
                     <div className="space-y-1.5 rounded-xl border border-[#2E6F40]/25 bg-[#F2F9F4] p-3.5">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-semibold text-[#2E6F40]">Saved!</span>
-                        <span className="text-[11px] text-[#557A5F]">
+                        <span className="text-xs text-[#557A5F]">
                           {lastDrop.sourceLang}
                           {lastDrop.usedFallback ? ' · Saaras fallback' : ' · Dictate'}
                         </span>
@@ -1578,7 +1553,7 @@ function HomeApp() {
                         <span className="text-xs font-semibold text-[#1F1A14]">Care Insights</span>
                         {freshCare ? (
                           <span
-                            className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${selectedUrgency.pillClass}`}
+                            className={`rounded-full border px-2 py-0.5 text-xs font-semibold ${selectedUrgency.pillClass}`}
                           >
                             {selectedUrgency.label}
                             {freshCare.callNowProb != null
@@ -1587,20 +1562,20 @@ function HomeApp() {
                           </span>
                         ) : (
                           careState && (
-                            <span className="rounded-full border border-[#E8DEC8] bg-white px-2 py-0.5 text-[11px] text-[#6B5E4C]">
+                            <span className="rounded-full border border-[#E8DEC8] bg-white px-2 py-0.5 text-xs text-[#6B5E4C]">
                               Recently called
                             </span>
                           )
                         )}
                         {selectedTone && (
-                          <span className="text-[11px] text-[#6B5E4C]">· {selectedTone}</span>
+                          <span className="text-xs text-[#6B5E4C]">Mood: {selectedTone}</span>
                         )}
                       </div>
                       <button
                         type="button"
                         disabled={refreshingRadarMemberId !== null}
                         onClick={() => void handleRefreshRadar(selectedMember.id)}
-                        className="shrink-0 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1 text-[11px] font-medium text-[#4A3F32] disabled:opacity-50"
+                        className="shrink-0 rounded-lg border border-[#E8DEC8] bg-white px-2.5 py-1 text-xs font-medium text-[#4A3F32] disabled:opacity-50"
                       >
                         {refreshingRadarMemberId === selectedMember.id
                           ? 'Scoring...'
@@ -1620,11 +1595,11 @@ function HomeApp() {
                           “{careState.quotedHealthRaw}”
                         </p>
                         {careState.quotedHealthEnglish && (
-                          <p className="text-[11px] text-[#6B5E4C]">
+                          <p className="text-xs text-[#6B5E4C]">
                             (Translated) {careState.quotedHealthEnglish}
                           </p>
                         )}
-                        <p className="text-[10px] text-[#8A7963]">
+                        <p className="text-xs text-[#8A7963]">
                           From family note — not medical advice.
                         </p>
                       </div>
@@ -1642,7 +1617,7 @@ function HomeApp() {
                               type="button"
                               disabled={resolvingPromiseKey !== null}
                               onClick={() => void handleResolvePromise(selectedMember.id, idx)}
-                              className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                              className="shrink-0 rounded-md bg-[#2E6F40] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
                             >
                               {resolvingPromiseKey === `${selectedMember.id}:${idx}` ? '...' : 'Done'}
                             </button>
@@ -1686,7 +1661,7 @@ function HomeApp() {
                             key={drop.id}
                             className="space-y-1.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
                           >
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B5E4C]">
+                            <div className="flex items-center justify-between gap-2 text-xs text-[#6B5E4C]">
                               <div className="flex items-center gap-1.5">
                                 <span>{drop.sourceLang}</span>
                                 <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#B85D19]">
@@ -1697,7 +1672,7 @@ function HomeApp() {
                                 type="button"
                                 disabled={deletingDropId === drop.id}
                                 onClick={() => void handleDeleteCue(drop.id)}
-                                className="rounded border border-[#E8DEC8] bg-white px-2 py-0.5 text-[11px] font-medium text-[#9B291B] disabled:opacity-50"
+                                className="rounded border border-[#E8DEC8] bg-white px-2 py-0.5 text-xs font-medium text-[#9B291B] disabled:opacity-50"
                               >
                                 {deletingDropId === drop.id ? 'Deleting...' : '🗑️ Delete'}
                               </button>
@@ -1751,6 +1726,41 @@ function HomeApp() {
           />
         )}
       </main>
+
+      <nav
+        aria-label="Phone navigation"
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-[#E8DEC8] bg-white pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="mx-auto grid max-w-md grid-cols-3">
+          {(
+            [
+              { id: 'calls', label: 'Calls', icon: '📞' },
+              { id: 'contacts', label: 'Contacts', icon: '👪' },
+              { id: 'spark', label: 'Chai Spark', icon: '☕' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              aria-current={tab === item.id ? 'page' : undefined}
+              onClick={() => {
+                setTab(item.id);
+                window.scrollTo(0, 0);
+              }}
+              className={`flex flex-col items-center gap-0.5 border-t-2 py-2.5 text-sm font-semibold transition ${
+                tab === item.id
+                  ? 'border-[#B85D19] text-[#B85D19]'
+                  : 'border-transparent text-[#6B5E4C]'
+              }`}
+            >
+              <span aria-hidden="true" className="text-xl leading-none">
+                {item.icon}
+              </span>
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </nav>
     </div>
   );
 }

@@ -9,6 +9,8 @@ import {
   type SavedDrop,
   submitGuestStory,
 } from '../lib/api';
+import { joinTextFor } from '../lib/joinText';
+import { sparkTextFor } from '../lib/sparkText';
 import { type RecordedClip, VoiceRecorder } from './VoiceRecorder';
 
 interface JoinGroupViewProps {
@@ -42,6 +44,15 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
       return null;
     }
   });
+
+  const lang = guestMember?.preferredLanguage ?? preferredLang;
+  const text = joinTextFor(lang);
+  const recorderText = sparkTextFor(lang);
+
+  function showError(err: unknown) {
+    console.warn('Group action failed', err);
+    setError(lang === 'en-IN' && err instanceof Error ? err.message : recorderText.tryAgain);
+  }
 
   const [savingStory, setSavingStory] = useState(false);
   const [savedStory, setSavedStory] = useState<SavedDrop | null>(null);
@@ -98,7 +109,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
       setDisplayName('');
       await loadGroup();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not join group.');
+      showError(err);
     } finally {
       setJoining(false);
     }
@@ -117,7 +128,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
       setSavedStory(drop);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save your voice story.');
+      showError(err);
       return false;
     } finally {
       setSavingStory(false);
@@ -150,7 +161,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
             : prev,
         );
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to prepare audio.');
+        showError(err);
         return;
       } finally {
         setPreparingIdx(null);
@@ -164,7 +175,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
     if (el.readyState >= 1) el.currentTime = 0;
     setActiveIdx(idx);
     void el.play().catch(() => {
-      setAudioNotice('Tap Play on the audio bar above to listen to this segment.');
+      setAudioNotice(recorderText.tryAgain);
     });
   }
 
@@ -184,7 +195,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
 
   return (
     <div className="min-h-screen bg-[#FAF6EE] px-4 py-8 text-[#1F1A14]">
-      <main className="mx-auto max-w-md space-y-5">
+      <main lang={lang} className="mx-auto max-w-md space-y-5">
         <header className="text-center">
           <p className="text-xs font-semibold uppercase tracking-wide text-[#B85D19]">
             Khaana Khaya? · Chai Spark Group
@@ -194,7 +205,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
           </h1>
           {details && (
             <p className="mt-1 text-xs text-[#6B5E4C]">
-              Hosted by {details.ownerName} · {details.memberCount} / {details.maxMembers} joined
+              {details.ownerName} · {details.memberCount} / {details.maxMembers}
             </p>
           )}
         </header>
@@ -218,14 +229,12 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
           <>
             <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-[#1F1A14]">Members in this Group</h2>
-                <span className="rounded-full bg-[#FAF6EE] px-2.5 py-0.5 text-[11px] font-medium text-[#6B5E4C]">
+                <h2 className="text-base font-semibold text-[#1F1A14]">{text.members}</h2>
+                <span className="rounded-full bg-[#FAF6EE] px-2.5 py-0.5 text-xs font-medium text-[#6B5E4C]">
                   {details.memberCount} / {details.maxMembers}
                 </span>
               </div>
-              {details.members.length === 0 ? (
-                <p className="text-xs text-[#6B5E4C]">Be the first to join with your name below.</p>
-              ) : (
+              {details.members.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {details.members.map((m) => (
                     <span
@@ -246,30 +255,13 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
             {!guestMember ? (
               details.memberCount >= details.maxMembers ? (
                 <div className="rounded-2xl border border-[#D9822B]/40 bg-[#FFF8EE] p-4 text-sm text-[#8E430D]">
-                  This group is full ({details.maxMembers}/{details.maxMembers}). You can still
-                  listen to Sunday Adda episodes below.
+                  {text.full}
                 </div>
               ) : (
                 <form
                   onSubmit={handleJoinSubmit}
                   className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4"
                 >
-                  <div>
-                    <h2 className="text-base font-semibold text-[#1F1A14]">
-                      Join without creating an account
-                    </h2>
-                    <p className="mt-0.5 text-xs text-[#6B5E4C]">
-                      Share &lt;=25s voice stories and hear the weekly Sunday Adda podcast.
-                    </p>
-                  </div>
-                  <input
-                    required
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Your name (e.g. Buaji, Kabir)"
-                    maxLength={48}
-                    className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2.5 text-sm outline-none focus:border-[#B85D19]"
-                  />
                   <select
                     aria-label="Your preferred language"
                     value={preferredLang}
@@ -278,16 +270,33 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                   >
                     {SARVAM_LANGUAGES.map((l) => (
                       <option key={l.code} value={l.code}>
-                        {l.label} ({l.nativeName})
+                        {l.nativeName}
                       </option>
                     ))}
                   </select>
+                  <div>
+                    <h2 className="text-base font-semibold text-[#1F1A14]">
+                      {text.title}
+                    </h2>
+                    <p className="mt-1 text-sm text-[#6B5E4C]">
+                      {text.detail}
+                    </p>
+                  </div>
+                  <input
+                    required
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    aria-label={text.name}
+                    placeholder={text.name}
+                    maxLength={48}
+                    className="w-full rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] px-3 py-2.5 text-sm outline-none focus:border-[#B85D19]"
+                  />
                   <button
                     type="submit"
                     disabled={joining}
                     className="w-full rounded-xl bg-[#B85D19] px-4 py-3 text-sm font-semibold text-white disabled:opacity-50"
                   >
-                    {joining ? 'Joining...' : `Join ${details.groupName}`}
+                    {joining ? text.preparing : text.join}
                   </button>
                 </form>
               )
@@ -295,11 +304,11 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
               <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <p className="text-xs font-semibold text-[#2E6F40]">
-                      Joined as {guestMember.displayName}
+                    <p className="text-sm font-semibold text-[#2E6F40]">
+                      {guestMember.displayName}
                     </p>
                     <h2 className="text-base font-semibold text-[#1F1A14]">
-                      Share a 25s Voice Story
+                      {text.share}
                     </h2>
                   </div>
                   <button
@@ -311,22 +320,23 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                     }}
                     className="text-xs text-[#6B5E4C] underline"
                   >
-                    Switch name
+                    {text.changeName}
                   </button>
                 </div>
 
                 <VoiceRecorder
                   disabled={savingStory}
                   isSaving={savingStory}
-                  buttonLabel="Tap to Share Voice Story"
-                  saveLabel="Send to Group"
+                  buttonLabel={`🎙️ ${recorderText.record}`}
+                  saveLabel={recorderText.send}
+                  text={recorderText}
                   onSave={handleStorySave}
                 />
 
                 {savedStory && (
                   <div className="space-y-1 rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] p-3">
                     <p className="text-xs font-semibold text-[#2E6F40]">
-                      Saved! Added for the next Sunday Adda.
+                      {text.saved}
                     </p>
                     <p className="text-sm text-[#1F1A14]">{savedStory.cleanText}</p>
                     {savedStory.sourceLang !== 'en-IN' &&
@@ -344,9 +354,9 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
             <section className="space-y-3 rounded-2xl border border-[#E8DEC8] bg-white p-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-semibold text-[#1F1A14]">Sunday Adda Podcast</h2>
+                  <h2 className="text-base font-semibold text-[#1F1A14]">Sunday Adda</h2>
                   <p className="text-xs text-[#6B5E4C]">
-                    {ep ? ep.title : 'No weekly episode generated yet.'}
+                    {ep ? ep.title : text.noEpisode}
                   </p>
                 </div>
                 {ep && ep.segments.length > 0 && (
@@ -356,7 +366,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                     onClick={() => void playEpisodeSegment(0, true)}
                     className="shrink-0 rounded-xl bg-[#1F1A14] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
                   >
-                    Play Episode
+                    {text.playAll}
                   </button>
                 )}
               </div>
@@ -372,7 +382,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                   >
                     {activeSeg && (
                       <p className="text-xs font-semibold text-[#B85D19]">
-                        Playing part {activeSeg.idx + 1}: {activeSeg.speakerLabel}
+                        {activeSeg.idx + 1}. {activeSeg.speakerLabel}
                       </p>
                     )}
                     <audio
@@ -383,7 +393,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                       onEnded={() => void handleSegmentEnded()}
                       className="w-full"
                     />
-                    {audioNotice && <p className="text-[11px] text-[#6B5E4C]">{audioNotice}</p>}
+                    {audioNotice && <p className="text-xs text-[#6B5E4C]">{audioNotice}</p>}
                   </div>
 
                   <ol className="space-y-2">
@@ -392,7 +402,7 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                         key={seg.idx}
                         className="space-y-1.5 rounded-xl border border-[#E8DEC8] bg-[#FAF6EE] p-3"
                       >
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2 text-xs">
                           <span className="font-semibold text-[#4A3F32]">
                             {seg.idx + 1}. {seg.speakerLabel}
                           </span>
@@ -400,9 +410,9 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
                             type="button"
                             disabled={preparingIdx !== null}
                             onClick={() => void playEpisodeSegment(seg.idx, false)}
-                            className="rounded-lg bg-[#2E6F40] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                            className="rounded-lg bg-[#2E6F40] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50"
                           >
-                            {preparingIdx === seg.idx ? 'Preparing...' : 'Play'}
+                            {preparingIdx === seg.idx ? text.preparing : text.play}
                           </button>
                         </div>
                         <p className="text-sm text-[#1F1A14]">

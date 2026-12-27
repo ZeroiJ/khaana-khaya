@@ -285,7 +285,7 @@ export function AddaPanel({ auth, groups = [], onAuthError }: AddaPanelProps) {
               onEnded={() => void handleSegmentEnded()}
               className="w-full"
             />
-            {audioNotice && <p className="text-[11px] text-[#6B5E4C]">{audioNotice}</p>}
+            {audioNotice && <p className="text-xs text-[#6B5E4C]">{audioNotice}</p>}
           </div>
 
           <ol className="space-y-2.5">
@@ -301,7 +301,7 @@ export function AddaPanel({ auth, groups = [], onAuthError }: AddaPanelProps) {
                       : 'border-[#E8DEC8] bg-[#FAF6EE]'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-semibold text-[#4A3F32]">
                       {seg.idx + 1}. {seg.speakerLabel} · {seg.memberName}
                     </span>
