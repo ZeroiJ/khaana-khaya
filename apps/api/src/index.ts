@@ -1921,7 +1921,6 @@ app.post('/api/sparks', guardMutation, async (c) => {
       .all<{ clean_text: string; english_canonical_text: string }>();
 
     questionEnglish = await generateSparkQuestion(c.env.SARVAM_API_KEY, {
-      memberName: member.name,
       relation: member.relation,
       drops: drops.map((d) => ({
         cleanText: d.clean_text,
@@ -1934,7 +1933,7 @@ app.post('/api/sparks', guardMutation, async (c) => {
   const questionNative =
     targetLang === 'en-IN'
       ? questionEnglish
-      : await translateText(c.env.SARVAM_API_KEY, questionEnglish, targetLang);
+      : await translateText(c.env.SARVAM_API_KEY, questionEnglish, targetLang, 'classic-colloquial');
 
   const questionAudio = await synthesizeWhisperMp3(c.env.SARVAM_API_KEY, questionNative, targetLang);
   const id = `spark-${crypto.randomUUID()}`;

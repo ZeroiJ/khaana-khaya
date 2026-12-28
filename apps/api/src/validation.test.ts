@@ -28,7 +28,7 @@ import {
   validateSparkCreateInput,
   verifyQuotedHealthRaw,
 } from './lib/validation.ts';
-import { buildWhisperPrompts, getCalmSpeaker } from './lib/sarvam.ts';
+import { buildSparkPrompts, buildWhisperPrompts, getCalmSpeaker } from './lib/sarvam.ts';
 import { SARVAM_LANGUAGES } from '@khaana/shared';
 
 test('validateMemberInput enforces required fields and normalizes Odia', () => {
@@ -300,5 +300,23 @@ test('buildWhisperPrompts speaks to the user using relation without memberName',
 
   assert.match(systemPrompt, /Speak TO THE USER, never to the relative/);
   assert.match(userPrompt, /Relation: your grandmother/);
+  assert.equal(userPrompt.includes('Dadi'), false);
+});
+
+test('buildSparkPrompts speaks to recipient in second person without memberName', () => {
+  const { systemPrompt, userPrompt } = buildSparkPrompts({
+    relation: 'Grandmother',
+    memberName: 'Dadi',
+    drops: [
+      {
+        cleanText: 'गुडघ्यात थोडं दुखतंय.',
+        englishCanonicalText: 'Knee has been aching a bit.',
+      },
+    ],
+  });
+
+  assert.match(systemPrompt, /second person \("you"\)/);
+  assert.match(systemPrompt, /Never start with or use names/);
+  assert.match(userPrompt, /Relation: Grandmother/);
   assert.equal(userPrompt.includes('Dadi'), false);
 });

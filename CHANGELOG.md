@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.4] - 2026-12-28 (Chai Spark Second-Person Addressing & Demo Circle Cleanup)
+
+### Fixed & Changed
+- **Chai Spark Addressing (`apps/api/src/lib/sarvam.ts`, `apps/api/src/index.ts`):**
+  - Extracted `buildSparkPrompts({ relation, drops })` mirroring `buildWhisperPrompts`: sparks are now written directly to the recipient in second person ("you") with `Relation:` for context only — `memberName` is never placed in the prompt or fallback, so Mayura can no longer turn "Dadi" into "दादा" or "Maa" into "Ma'am".
+  - `POST /api/sparks` now translates non-English questions with `translateText(..., 'classic-colloquial')` for natural Marathi/Hindi with fewer English loanwords.
+- **Shared Demo Circle (`default`):** Cleaned non-demo members/drops/sparks from remote D1, reseeded the 4 demo contacts, and re-warmed all 4 cached whispers.
+
 ## [0.5.3] - 2026-12-27 (1-Tap Companion Call Auto-Listen & Pause Whisper)
 
 ### Added & Changed

@@ -264,31 +264,41 @@ export async function generateWhisperScript(
   });
 }
 
-export async function generateSparkQuestion(
-  apiKey: string,
-  opts: { memberName: string; relation: string; drops: WhisperDropInput[] },
-): Promise<string> {
+export function buildSparkPrompts(opts: {
+  relation: string;
+  drops: WhisperDropInput[];
+  // Ignored: names like "Dadi"/"Maa" get mistranslated (दादा / Ma'am) by Mayura.
+  memberName?: string;
+}): { systemPrompt: string; userPrompt: string } {
   const notes = opts.drops
     .slice(0, 5)
     .map((d, idx) => `${idx + 1}. ${d.englishCanonicalText || d.cleanText}`)
     .join('\n');
 
-  const fallbackDefault = `What is one small moment or good meal you enjoyed this week, ${opts.memberName}?`;
+  return {
+    systemPrompt:
+      'You write a single warm family story prompt ("Chai Spark") sent directly to the recipient for a quick voice reply. ' +
+      'Speak directly to the recipient in second person ("you"). Never start with or use names or English/Romanized kinship titles like "Dadi", "Nani", "Maa", "Papa", or "Dada". ' +
+      'Output exactly 1 warm, conversational sentence (180 characters max), plain text only, no markdown, quotes, or emojis.',
+    userPrompt: notes
+      ? `Relation: ${opts.relation}\nRecent context:\n${notes}\n\nWrite 1 gentle question they would enjoy answering in a 20-second voice note, speaking directly to them as "you":`
+      : `Relation: ${opts.relation}\nNo recent notes yet.\n\nWrite 1 warm everyday question about food, health, or a favorite memory they can answer in 20 seconds, speaking directly to them as "you":`,
+  };
+}
+
+export async function generateSparkQuestion(
+  apiKey: string,
+  opts: { relation: string; drops: WhisperDropInput[]; memberName?: string },
+): Promise<string> {
+  const fallbackDefault = 'What is one small moment or good meal you enjoyed this week?';
   try {
-    const question = await callSarvamChat(
-      apiKey,
-      'You write a single warm family story prompt ("Chai Spark") to send to an elder or loved one for a quick voice reply. ' +
-        'Output exactly 1 warm, conversational sentence (180 characters max), plain text only, no markdown, quotes, or emojis.',
-      notes
-        ? `Person: ${opts.memberName} (${opts.relation})\nRecent context:\n${notes}\n\nWrite 1 gentle question they would enjoy answering in a 20-second voice note:`
-        : `Person: ${opts.memberName} (${opts.relation})\nNo recent notes yet.\n\nWrite 1 warm everyday question about food, health, or a favorite memory they can answer in 20 seconds:`,
-      {
-        maxTokens: 140,
-        temperature: 0.5,
-        maxChars: 180,
-        emptyError: 'Sarvam 105B returned an empty spark question.',
-      },
-    );
+    const { systemPrompt, userPrompt } = buildSparkPrompts(opts);
+    const question = await callSarvamChat(apiKey, systemPrompt, userPrompt, {
+      maxTokens: 140,
+      temperature: 0.5,
+      maxChars: 180,
+      emptyError: 'Sarvam 105B returned an empty spark question.',
+    });
     return question || fallbackDefault.slice(0, 180);
   } catch (err) {
     console.warn('Spark question generation failed, using fallback:', err);
