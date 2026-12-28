@@ -8,16 +8,16 @@ import {
   type Member,
   type SavedDrop,
   speakDropAudio,
-  uploadDrop,
+  transcribeCallChunk,
 } from '../lib/api';
 import { describeMicError, detectRecorderFormat, filenameFromMime } from '../lib/audio';
 import { type RecordedClip, VoiceRecorder } from './VoiceRecorder';
 
-const SEGMENT_MS = 20_000;
+const SEGMENT_MS = 24_000;
 const MAX_ENTRIES = 15;
 const MAX_PENDING_CHUNKS = 5;
-const MAX_PENDING_CHUNK_BYTES = 350_000;
-const MAX_CONSECUTIVE_422 = 2;
+const MAX_CAPTURED_CLIPS = 15;
+const SILENT_PEAK_RMS = 0.012;
 const QUIET_RMS_THRESHOLD = 0.015;
 const SPEECH_INTERRUPT_RMS = 0.045;
 const SILENCE_TRIGGER_MS = 2500;
@@ -30,6 +30,11 @@ export interface CallLogEntry {
   sourceLang: string;
   synced: boolean;
   createdAt: number;
+}
+
+interface CapturedClip {
+  blob: Blob;
+  filename: string;
 }
 
 interface PendingAudioChunk {
@@ -111,18 +116,6 @@ export function clearCallBuffer(memberId: string): void {
   }
 }
 
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      if (typeof reader.result === 'string') resolve(reader.result);
-      else reject(new Error('Failed to serialize audio chunk.'));
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('FileReader error'));
-    reader.readAsDataURL(blob);
-  });
-}
-
 async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   const res = await fetch(dataUrl);
   return res.blob();
@@ -158,7 +151,6 @@ export function CallSessionBar({
   onSkipWhisper,
   onCallEnded,
   onCancel,
-  onCaptureSaved,
   onAuthError,
 }: CallSessionBarProps) {
   const [entries, setEntries] = useState<CallLogEntry[]>(() => {
@@ -180,7 +172,10 @@ export function CallSessionBar({
   const [segmentElapsedMs, setSegmentElapsedMs] = useState(0);
   const [micNotice, setMicNotice] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [capturedClipCount, setCapturedClipCount] = useState(0);
+  const [silentClipCount, setSilentClipCount] = useState(0);
+  const [consecutiveSilent, setConsecutiveSilent] = useState(0);
+  const [endingStatus, setEndingStatus] = useState<string | null>(null);
 
   const [called, setCalled] = useState(() => {
     const stored = readCallBuffer(member.id);
@@ -203,8 +198,16 @@ export function CallSessionBar({
   const manualStopRef = useRef(false);
   const listeningRef = useRef(false);
   const calledRef = useRef(called);
-  const consecutive422Ref = useRef(0);
   const stopWaiterRef = useRef<(() => void) | null>(null);
+  const capturedClipsRef = useRef<CapturedClip[]>([]);
+  // Joined transcript cache so a failed End Call retry doesn't re-spend STT credits.
+  const finalTranscriptCacheRef = useRef<{ count: number; text: string } | null>(null);
+  const segmentPeakRmsRef = useRef(0);
+  const liveRmsRef = useRef(0);
+  const rmsActiveRef = useRef(false);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const rmsIntervalRef = useRef<number | null>(null);
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
@@ -241,6 +244,13 @@ export function CallSessionBar({
 
   // Leaves "last called" untouched because the call never happened.
   function handleCancel() {
+    // Local clips were never uploaded, so cancelling spends 0 credits.
+    capturedClipsRef.current = [];
+    finalTranscriptCacheRef.current = null;
+    setCapturedClipCount(0);
+    setSilentClipCount(0);
+    setConsecutiveSilent(0);
+    setEndingStatus(null);
     clearCallBuffer(member.id);
     onCancel();
   }
@@ -264,8 +274,74 @@ export function CallSessionBar({
     }
   }
 
+  function stopRmsMonitor() {
+    if (rmsIntervalRef.current !== null) {
+      window.clearInterval(rmsIntervalRef.current);
+      rmsIntervalRef.current = null;
+    }
+    rmsActiveRef.current = false;
+    liveRmsRef.current = 0;
+    analyserRef.current = null;
+    const ctx = audioCtxRef.current;
+    audioCtxRef.current = null;
+    if (ctx) void ctx.close().catch(() => {});
+  }
+
+  // One shared monitor: tracks per-segment peak RMS locally and feeds Earbud Pause Whisper.
+  function startRmsMonitor(stream: MediaStream) {
+    stopRmsMonitor();
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    try {
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      audioCtxRef.current = ctx;
+      analyserRef.current = analyser;
+      rmsActiveRef.current = true;
+      const samples = new Uint8Array(analyser.fftSize);
+      rmsIntervalRef.current = window.setInterval(() => {
+        if (!listeningRef.current) return;
+        analyser.getByteTimeDomainData(samples);
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const centered = (samples[i] - 128) / 128;
+          sumSq += centered * centered;
+        }
+        const rms = Math.sqrt(sumSq / samples.length);
+        liveRmsRef.current = rms;
+        if (rms > segmentPeakRmsRef.current) segmentPeakRmsRef.current = rms;
+      }, 160);
+    } catch {
+      rmsActiveRef.current = false;
+    }
+  }
+
+  function bufferCapturedClip(blob: Blob, filename: string, peakRms: number, monitorRan: boolean) {
+    // Only discard when the monitor actually ran; unknown peaks keep the clip.
+    if (monitorRan && peakRms < SILENT_PEAK_RMS) {
+      setSilentClipCount((n) => n + 1);
+      setConsecutiveSilent((n) => n + 1);
+      return;
+    }
+    setConsecutiveSilent(0);
+    capturedClipsRef.current = [...capturedClipsRef.current, { blob, filename }].slice(
+      -MAX_CAPTURED_CLIPS,
+    );
+    finalTranscriptCacheRef.current = null;
+    setCapturedClipCount(capturedClipsRef.current.length);
+  }
+
   function releaseStream() {
     clearSegmentTimers();
+    stopRmsMonitor();
     streamRef.current?.getTracks().forEach((t) => {
       t.onended = null;
       t.stop();
@@ -327,134 +403,6 @@ export function CallSessionBar({
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, [handleMicStolen]);
 
-  const queuePendingChunk = useCallback(
-    async (chunkId: string, blob: Blob, filename: string, lang: string, createdAt: number) => {
-      const pendingEntry: CallLogEntry = {
-        id: chunkId,
-        text: 'Audio segment saved locally — pending upload',
-        sourceLang: lang,
-        synced: false,
-        createdAt,
-      };
-      const nextEntries = [...entriesRef.current.filter((e) => e.id !== chunkId), pendingEntry].slice(
-        -MAX_ENTRIES,
-      );
-
-      let nextPending = pendingRef.current;
-      if (blob.size <= MAX_PENDING_CHUNK_BYTES) {
-        try {
-          const dataUrl = await blobToDataUrl(blob);
-          nextPending = [
-            ...pendingRef.current.filter((c) => c.id !== chunkId),
-            {
-              id: chunkId,
-              dataUrl,
-              filename,
-              sourceLang: lang,
-              callSessionId: session.id,
-              createdAt,
-            },
-          ].slice(-MAX_PENDING_CHUNKS);
-        } catch {
-          // Skip binary caching if serialization fails.
-        }
-      }
-      persistBuffer(nextEntries, nextPending);
-    },
-    [persistBuffer, session.id],
-  );
-
-  const uploadSegmentBlob = useCallback(
-    async (chunkId: string, blob: Blob, filename: string, lang: string, createdAt: number) => {
-      setIsSyncing(true);
-      setSyncError(null);
-      try {
-        const drop = await uploadDrop(
-          {
-            audio: blob,
-            filename,
-            aboutMemberId: member.id,
-            sourceLang: lang,
-            kind: 'call_capture',
-            callSessionId: session.id,
-          },
-          authRef.current,
-        );
-        consecutive422Ref.current = 0;
-        const syncedEntry: CallLogEntry = {
-          id: chunkId,
-          text: drop.rawTranscript || drop.cleanText,
-          englishText:
-            drop.sourceLang !== 'en-IN' && drop.englishCanonicalText !== drop.cleanText
-              ? drop.englishCanonicalText
-              : undefined,
-          sourceLang: drop.sourceLang,
-          synced: true,
-          createdAt: drop.createdAt,
-        };
-        const nextEntries = [...entriesRef.current.filter((e) => e.id !== chunkId), syncedEntry].slice(
-          -MAX_ENTRIES,
-        );
-        const nextPending = pendingRef.current.filter((p) => p.id !== chunkId);
-        persistBuffer(nextEntries, nextPending);
-        onCaptureSaved(drop);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          onAuthError(err);
-        }
-        if (err instanceof ApiError && err.status === 422) {
-          consecutive422Ref.current += 1;
-          if (consecutive422Ref.current >= MAX_CONSECUTIVE_422 && listeningRef.current) {
-            stopListeningWithNotice(
-              "No audio reached the browser mic — single-phone cellular calls mute browser recording. Use 'How was the call?' Quick Debrief below after hanging up, or run Live Listen from a laptop on speakerphone.",
-            );
-          }
-          return;
-        }
-        if (err instanceof ApiError && (err.status === 403 || err.status === 400)) {
-          setSyncError(err.message);
-          return;
-        }
-        setSyncError(err instanceof Error ? err.message : 'Offline — queued chunk locally.');
-        await queuePendingChunk(chunkId, blob, filename, lang, createdAt);
-      } finally {
-        setIsSyncing(false);
-      }
-    },
-    [
-      member.id,
-      onAuthError,
-      onCaptureSaved,
-      persistBuffer,
-      queuePendingChunk,
-      session.id,
-      stopListeningWithNotice,
-    ],
-  );
-
-  const flushPendingChunks = useCallback(async () => {
-    const queued = [...pendingRef.current];
-    if (queued.length === 0) return;
-
-    for (const chunk of queued) {
-      if (chunk.callSessionId !== session.id) continue;
-      try {
-        const blob = await dataUrlToBlob(chunk.dataUrl);
-        await uploadSegmentBlob(chunk.id, blob, chunk.filename, chunk.sourceLang, chunk.createdAt);
-      } catch {
-        // Keep remaining items in queue.
-      }
-    }
-  }, [session.id, uploadSegmentBlob]);
-
-  useEffect(() => {
-    const onOnline = () => {
-      void flushPendingChunks();
-    };
-    window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, [flushPendingChunks]);
-
   function startOneSegment(stream: MediaStream) {
     if (!stream.getTracks().some((t) => t.readyState === 'live')) {
       handleMicStolen();
@@ -469,6 +417,7 @@ export function CallSessionBar({
     recorderRef.current = recorder;
     const chunks: Blob[] = [];
     const startedAt = Date.now();
+    segmentPeakRmsRef.current = 0;
     setSegmentElapsedMs(0);
 
     recorder.ondataavailable = (ev) => {
@@ -480,6 +429,9 @@ export function CallSessionBar({
     };
 
     recorder.onstop = () => {
+      // Capture before startOneSegment resets the peak / releaseStream stops the monitor.
+      const peakRms = segmentPeakRmsRef.current;
+      const monitorRan = rmsActiveRef.current && audioCtxRef.current?.state === 'running';
       clearSegmentTimers();
       const elapsed = Date.now() - startedAt;
       const resolvedMime = recorder.mimeType || detected.mimeType || 'audio/mp4';
@@ -506,8 +458,7 @@ export function CallSessionBar({
       }
 
       if (blob.size > 0 && elapsed >= 500) {
-        const chunkId = `cap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        void uploadSegmentBlob(chunkId, blob, filename, speechLang, startedAt);
+        bufferCapturedClip(blob, filename, peakRms, monitorRan);
       }
     };
 
@@ -529,7 +480,7 @@ export function CallSessionBar({
     if (listeningRef.current) return;
     setMicNotice(null);
     setSyncError(null);
-    consecutive422Ref.current = 0;
+    setConsecutiveSilent(0);
 
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setMicNotice('Live mic capture is unsupported here. Use Quick Debrief after your call.');
@@ -552,6 +503,7 @@ export function CallSessionBar({
         };
       });
 
+      startRmsMonitor(stream);
       startOneSegment(stream);
     } catch (err) {
       releaseStream();
@@ -591,10 +543,8 @@ export function CallSessionBar({
       return;
     }
 
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    // Shared RMS monitor from startLiveListen — no second AudioContext on the same stream.
+    if (!rmsActiveRef.current) return;
 
     let closed = false;
     let quietStart: number | null = null;
@@ -607,30 +557,9 @@ export function CallSessionBar({
     cueAudio.volume = 0.35;
     cueAudioRef.current = cueAudio;
 
-    let ctx: AudioContext | null = null;
-    let intervalId: number | null = null;
-
-    try {
-      ctx = new AudioCtx();
-      const source = ctx.createMediaStreamSource(activeStream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      source.connect(analyser);
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
-      }
-
-      const samples = new Uint8Array(analyser.fftSize);
-      intervalId = window.setInterval(() => {
-        if (closed || !listeningRef.current) return;
-        analyser.getByteTimeDomainData(samples);
-
-        let sumSq = 0;
-        for (let i = 0; i < samples.length; i++) {
-          const centered = (samples[i] - 128) / 128;
-          sumSq += centered * centered;
-        }
-        const rms = Math.sqrt(sumSq / samples.length);
+    const intervalId = window.setInterval(() => {
+      if (closed || !listeningRef.current) return;
+      const rms = liveRmsRef.current;
         const now = Date.now();
 
         if (rms > SPEECH_INTERRUPT_RMS && !cueAudio.paused) {
@@ -686,18 +615,14 @@ export function CallSessionBar({
         } else {
           quietStart = null;
         }
-      }, 160);
-    } catch {
-      return;
-    }
+    }, 160);
 
     return () => {
       closed = true;
-      if (intervalId !== null) window.clearInterval(intervalId);
+      window.clearInterval(intervalId);
       cueAudio.pause();
       cueAudioRef.current = null;
       revokeCurrent();
-      if (ctx) void ctx.close().catch(() => {});
     };
   }, [earbudWhisper, isListening, activeStream, cueDrops.length]);
 
@@ -735,7 +660,43 @@ export function CallSessionBar({
 
     try {
       await stopActiveCaptureBeforeEnd();
-      await flushPendingChunks();
+
+      const clips: CapturedClip[] = [...capturedClipsRef.current];
+      // Legacy pending chunks (saved by older app versions) join the same transcribe-once flow.
+      for (const pending of pendingRef.current) {
+        if (pending.callSessionId !== session.id) continue;
+        try {
+          clips.push({ blob: await dataUrlToBlob(pending.dataUrl), filename: pending.filename });
+        } catch {
+          // Skip unreadable legacy chunks.
+        }
+      }
+      if (pendingRef.current.length > 0) persistBuffer(entriesRef.current, []);
+
+      // Manual debrief (audio or notes) wins server-side, so don't spend STT credits on clips.
+      const manualDebrief = Boolean(debriefClip || debriefNotes.trim());
+      let callTranscript = '';
+      if (!manualDebrief && clips.length > 0) {
+        const cached = finalTranscriptCacheRef.current;
+        if (cached && cached.count === clips.length) {
+          callTranscript = cached.text;
+        } else {
+          const parts: string[] = [];
+          for (let i = 0; i < clips.length; i++) {
+            setEndingStatus(`Transcribing call part ${i + 1}/${clips.length}...`);
+            const part = await transcribeCallChunk(
+              session.id,
+              { audio: clips[i].blob, filename: clips[i].filename, sourceLang: 'auto' },
+              authRef.current,
+            );
+            const text = part.transcript.trim();
+            if (text) parts.push(text);
+          }
+          callTranscript = parts.join('\n');
+          finalTranscriptCacheRef.current = { count: clips.length, text: callTranscript };
+        }
+      }
+      setEndingStatus(null);
 
       const res = await endCallSession(
         session.id,
@@ -744,15 +705,23 @@ export function CallSessionBar({
           filename: debriefClip?.filename,
           sourceLang: speechLang,
           notes: debriefNotes.trim() || undefined,
+          callTranscript: callTranscript || undefined,
         },
         authRef.current,
       );
 
+      capturedClipsRef.current = [];
+      finalTranscriptCacheRef.current = null;
+      setCapturedClipCount(0);
       clearCallBuffer(member.id);
       onCallEnded(res);
       return true;
     } catch (err) {
+      setEndingStatus(null);
       if (err instanceof ApiError && err.status === 404) {
+        capturedClipsRef.current = [];
+        finalTranscriptCacheRef.current = null;
+        setCapturedClipCount(0);
         clearCallBuffer(member.id);
         onCallEnded({ ok: true, memberId: member.id, lastCalledAt: member.lastCalledAt ?? Date.now() });
         return true;
@@ -854,6 +823,11 @@ export function CallSessionBar({
             <span className="inline-block h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-[#C83E2B]" />
             <span>Taking notes on your call with {member.name}</span>
           </div>
+          <p role="status" className="rounded-lg bg-white px-3 py-2 text-xs font-medium text-[#557A5F]">
+            {consecutiveSilent >= 2
+              ? "No speech hitting browser mic — if calling on this same phone, use 'How was the call?' below after hanging up."
+              : `Listening locally (0 credits used yet) · ${capturedClipCount} speech clip(s) ready for End Call${silentClipCount > 0 ? ` · ${silentClipCount} silent clip(s) discarded` : ''}`}
+          </p>
 
           {cueDrops.length > 0 && (
             <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#E8DEC8] bg-white px-3 py-2">
@@ -908,25 +882,24 @@ export function CallSessionBar({
         </p>
       )}
 
-      {pendingChunks.length > 0 && (
-        <div className="flex items-center justify-between rounded-lg border border-[#B85D19]/30 bg-[#FFF8EE] px-3 py-2 text-xs text-[#8E430D]">
-          <span>{pendingChunks.length} queued segment(s) waiting to sync</span>
-          <button
-            type="button"
-            disabled={isSyncing}
-            onClick={() => void flushPendingChunks()}
-            className="font-semibold underline disabled:opacity-50"
-          >
-            {isSyncing ? 'Syncing...' : 'Retry Sync'}
-          </button>
-        </div>
+      {endingStatus && (
+        <p role="status" className="rounded-lg bg-white px-3 py-2 text-xs font-medium text-[#B85D19]">
+          {endingStatus}
+        </p>
+      )}
+
+      {!isListening && capturedClipCount > 0 && (
+        <p role="status" className="rounded-lg bg-white px-3 py-2 text-xs font-medium text-[#557A5F]">
+          Listening locally (0 credits used yet) · {capturedClipCount} speech clip(s) ready for End
+          Call
+          {silentClipCount > 0 ? ` · ${silentClipCount} silent clip(s) discarded` : ''}
+        </p>
       )}
 
       {entries.length > 0 && (
         <div className="space-y-1.5 rounded-lg border border-[#E8DEC8] bg-white p-2.5">
           <div className="flex items-center justify-between text-xs font-semibold text-[#6B5E4C]">
             <span>Live Call Log</span>
-            {isSyncing && <span className="text-[#B85D19]">Transcribing chunk...</span>}
           </div>
           <ul className="max-h-36 space-y-1.5 overflow-y-auto">
             {entries.map((entry) => (
@@ -956,7 +929,7 @@ export function CallSessionBar({
         </button>
       )}
 
-      {!isListening && pendingChunks.length === 0 && (
+      {!isListening && (
         <div className="flex justify-center gap-6 text-sm font-medium text-[#4A3F32]">
           {!called && (
             <button type="button" onClick={markCalled} className="py-1.5 underline">

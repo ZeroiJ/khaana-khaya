@@ -363,15 +363,36 @@ export async function startCallSession(
   return data.session;
 }
 
+export async function transcribeCallChunk(
+  sessionId: string,
+  params: { audio: Blob; filename: string; sourceLang?: string },
+  auth: string | AuthCredentials,
+): Promise<{ ok: boolean; transcript: string; sourceLang: string }> {
+  return postAudioForm<{ ok: boolean; transcript: string; sourceLang: string }>(
+    `/api/calls/${encodeURIComponent(sessionId)}/transcribe`,
+    params.audio,
+    params.filename,
+    { sourceLang: params.sourceLang ?? 'auto' },
+    auth,
+  );
+}
+
 export async function endCallSession(
   sessionId: string,
-  params: { audio?: Blob; filename?: string; sourceLang?: string; notes?: string },
+  params: {
+    audio?: Blob;
+    filename?: string;
+    sourceLang?: string;
+    notes?: string;
+    callTranscript?: string;
+  },
   auth: string | AuthCredentials,
 ): Promise<EndCallResult> {
   if (params.audio) {
     const fields: Record<string, string> = {};
     if (params.sourceLang) fields.sourceLang = params.sourceLang;
     if (params.notes) fields.notes = params.notes;
+    if (params.callTranscript) fields.callTranscript = params.callTranscript;
     return postAudioForm<EndCallResult>(
       `/api/calls/${encodeURIComponent(sessionId)}/end`,
       params.audio,
@@ -380,11 +401,10 @@ export async function endCallSession(
       auth,
     );
   }
-  return postJson<EndCallResult>(
-    `/api/calls/${encodeURIComponent(sessionId)}/end`,
-    params.notes ? { notes: params.notes } : {},
-    auth,
-  );
+  const body: { notes?: string; callTranscript?: string } = {};
+  if (params.notes) body.notes = params.notes;
+  if (params.callTranscript) body.callTranscript = params.callTranscript;
+  return postJson<EndCallResult>(`/api/calls/${encodeURIComponent(sessionId)}/end`, body, auth);
 }
 
 export async function refreshWhisper(

@@ -54,6 +54,10 @@ export function validateSourceLang(raw: unknown): string | null {
   return isSupportedLanguageCode(trimmed) ? normalizeLanguageCode(trimmed) : null;
 }
 
+export function sanitizeCallTranscript(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim().slice(0, 8000) : '';
+}
+
 export function inferAudioFilename(file: Blob): string {
   const maybeName = 'name' in file && typeof (file as File).name === 'string' ? (file as File).name : '';
   const type = (file.type || '').toLowerCase();

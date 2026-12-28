@@ -97,7 +97,8 @@ export async function dictateOrTranscribe(
     const cleanText = (dictated.text ?? '').trim();
     const isDegraded = dictated.degraded != null && dictated.degraded !== false;
 
-    if (!isDegraded && cleanText.length > 0) {
+    // Non-degraded empty text is real silence — returning here avoids a second (saaras) credit.
+    if (!isDegraded) {
       const detected = dictated.language_code && dictated.language_code !== 'unknown'
         ? normalizeLanguageCode(dictated.language_code)
         : fallbackLang;
@@ -124,6 +125,24 @@ export async function dictateOrTranscribe(
     sourceLang: detected,
     usedFallback: true,
   };
+}
+
+/** Single-credit STT only (no Dictate call beforehand). Empty transcript is a valid result. */
+export async function transcribeSpeechOnly(
+  apiKey: string,
+  file: Blob,
+  filename: string,
+  requestedLang = 'auto',
+): Promise<{ transcript: string; sourceLang: string }> {
+  const stt = await transcribeClip(apiKey, file, filename, requestedLang);
+  const transcript = (stt.transcript ?? '').trim();
+  const sourceLang =
+    stt.language_code && stt.language_code !== 'unknown'
+      ? normalizeLanguageCode(stt.language_code)
+      : requestedLang === 'auto'
+        ? 'unknown'
+        : normalizeLanguageCode(requestedLang);
+  return { transcript, sourceLang };
 }
 
 export type MayuraMode =
@@ -624,5 +643,53 @@ export async function matchCoveredCues(
   } catch (err) {
     console.warn('matchCoveredCues failed, returning empty:', err);
     return [];
+  }
+}
+
+export interface CallCueSummary {
+  cueRaw: string;
+  cueEnglish: string;
+  detectedLang: string;
+}
+
+/** Distills a whole call transcript into 1 reminder cue; falls back to clipped source text. */
+export async function summarizeCallToSingleCue(
+  apiKey: string,
+  transcriptsText: string,
+  relation: string,
+): Promise<CallCueSummary> {
+  const source = transcriptsText.trim().slice(0, 8000);
+  if (!source) return { cueRaw: '', cueEnglish: '', detectedLang: 'auto' };
+  const fallback: CallCueSummary = {
+    cueRaw: source.slice(0, 220),
+    cueEnglish: source.slice(0, 220),
+    detectedLang: 'auto',
+  };
+
+  try {
+    const raw = await callSarvamChatRaw(
+      apiKey,
+      'You distill a multi-turn bilingual family phone-call transcript into ONE short reminder cue as STRICT JSON only (no markdown). ' +
+        'Return exactly: {"cueRaw": string, "cueEnglish": string, "detectedLang": string}. ' +
+        'cueRaw is a concise reminder in the dominant language spoken on the call (code-mixed Hindi/Marathi/English is fine); ' +
+        'cueEnglish is the same reminder in plain English. Each must be <=220 characters and preserve the elder\'s key health, plan, or topic detail without fluff or greetings. ' +
+        'detectedLang is a language code like "mr-IN", "hi-IN", or "en-IN".',
+      `Relation: ${relation}\nCall transcript:\n${source}`,
+      { maxTokens: 260, temperature: 0.3, emptyError: 'Empty call summary response.' },
+    );
+
+    const parsed = parseJsonSafely<{ cueRaw?: unknown; cueEnglish?: unknown; detectedLang?: unknown }>(raw);
+    const cueRaw = typeof parsed?.cueRaw === 'string' ? cleanChatText(parsed.cueRaw).slice(0, 220) : '';
+    const cueEnglish =
+      typeof parsed?.cueEnglish === 'string' ? cleanChatText(parsed.cueEnglish).slice(0, 220) : '';
+    if (!cueRaw || !cueEnglish) return fallback;
+    const detectedLang =
+      typeof parsed?.detectedLang === 'string' && parsed.detectedLang.trim()
+        ? parsed.detectedLang.trim().slice(0, 20)
+        : 'auto';
+    return { cueRaw, cueEnglish, detectedLang };
+  } catch (err) {
+    console.warn('summarizeCallToSingleCue failed, using clipped fallback:', err);
+    return fallback;
   }
 }

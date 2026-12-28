@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.5] - 2026-12-28 (Zero-Credit Companion Calls & Single-Cue Debrief)
+
+### Fixed & Changed
+- **Silent-Audio Double Billing (`apps/api/src/lib/sarvam.ts`):** `dictateOrTranscribe` now returns immediately on non-degraded empty Dictate text (real silence) instead of also calling `saaras:v4`; STT fallback only runs when Dictate throws or is degraded.
+- **Transcribe-on-End Only (`apps/api/src/lib/sarvam.ts`, `apps/api/src/index.ts`):**
+  - Added single-credit `transcribeSpeechOnly` (`saaras:v4`, `codemix`, `unknown` for `auto`) and `POST /api/calls/:sessionId/transcribe` (404 missing / 403 ended, no drop insert/translation/refresh, empty transcript is 200).
+  - `POST /api/calls/:sessionId/end` accepts `callTranscript` (<=8000 chars): when no manual notes/audio debrief was sent, it matches covered cues against the transcript and distills the whole call into **1 `debrief` cue** via `summarizeCallToSingleCue` (clipped fallback on parse failure), respecting the 5/5 cap flow.
+- **Local-Only Live Listen (`apps/web/src/components/CallSessionBar.tsx`, `apps/web/src/lib/api.ts`):**
+  - Companion/Live Listen no longer uploads mid-call: 24s segments are buffered in RAM (`MAX_CAPTURED_CLIPS = 15`, FIFO), a shared RMS monitor discards whole-segment silence (`peakRms < 0.012`) on-device, and Cancel discards everything — **0 Sarvam credits while talking**. Status line shows clips ready / discarded silently.
+  - On End Call, buffered clips are transcribed sequentially (`sourceLang: 'auto'`, `Transcribing call part i/N...`, cached so retries don't re-spend) and sent as one `callTranscript`; single-phone **Quick Debrief** is untouched and wins over clips when used.
+
 ## [0.5.4] - 2026-12-28 (Chai Spark Second-Person Addressing & Demo Circle Cleanup)
 
 ### Fixed & Changed

@@ -13,6 +13,7 @@ import {
   parseJsonSafely,
   parseSegmentIndex,
   type RateBucketEntry,
+  sanitizeCallTranscript,
   validateAddaGenerateInput,
   validateAudioUpload,
   validateCallDropSession,
@@ -28,7 +29,13 @@ import {
   validateSparkCreateInput,
   verifyQuotedHealthRaw,
 } from './lib/validation.ts';
-import { buildSparkPrompts, buildWhisperPrompts, getCalmSpeaker } from './lib/sarvam.ts';
+import {
+  buildSparkPrompts,
+  buildWhisperPrompts,
+  dictateOrTranscribe,
+  getCalmSpeaker,
+  summarizeCallToSingleCue,
+} from './lib/sarvam.ts';
 import { SARVAM_LANGUAGES } from '@khaana/shared';
 
 test('validateMemberInput enforces required fields and normalizes Odia', () => {
@@ -319,4 +326,92 @@ test('buildSparkPrompts speaks to recipient in second person without memberName'
   assert.match(systemPrompt, /Never start with or use names/);
   assert.match(userPrompt, /Relation: Grandmother/);
   assert.equal(userPrompt.includes('Dadi'), false);
+});
+
+test('sanitizeCallTranscript trims, caps at 8000 chars, and rejects non-strings', () => {
+  assert.equal(sanitizeCallTranscript('  hello  '), 'hello');
+  assert.equal(sanitizeCallTranscript('x'.repeat(9000)).length, 8000);
+  assert.equal(sanitizeCallTranscript(42), '');
+  assert.equal(sanitizeCallTranscript(undefined), '');
+});
+
+test('dictateOrTranscribe does not call saaras:v4 for non-degraded empty silence', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  let dictatePayload: Record<string, unknown> = { transcript: '', text: '', language_code: null };
+
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const href = String(url);
+    calls.push(href);
+    if (href.includes('/v2/dictate')) {
+      return new Response(JSON.stringify(dictatePayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ transcript: 'fallback words', language_code: 'hi-IN' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const silent = await dictateOrTranscribe(
+      'test-key',
+      new Blob(['fake-audio']),
+      'clip.webm',
+      'auto',
+    );
+    assert.equal(silent.cleanText, '');
+    assert.equal(silent.usedFallback, false);
+    assert.deepEqual(calls, ['https://api.sarvam.ai/v2/dictate']);
+
+    // Degraded Dictate results still fall back to saaras:v4 exactly once.
+    calls.length = 0;
+    dictatePayload = { transcript: '', text: '', language_code: null, degraded: { reason: 'no_speech' } };
+    const degraded = await dictateOrTranscribe(
+      'test-key',
+      new Blob(['fake-audio']),
+      'clip.webm',
+      'auto',
+    );
+    assert.equal(degraded.cleanText, 'fallback words');
+    assert.equal(degraded.usedFallback, true);
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /speech-to-text/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('summarizeCallToSingleCue parses strict JSON and falls back to clipped text', async () => {
+  const originalFetch = globalThis.fetch;
+  let chatContent =
+    '{"cueRaw":"Knee pain since Tuesday; medicine taken.","cueEnglish":"Knee has been aching since Tuesday, though medicine was taken.","detectedLang":"mr-IN"}';
+
+  globalThis.fetch = (async (_url: string | URL | Request) => {
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: chatContent } }] }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const summary = await summarizeCallToSingleCue(
+      'test-key',
+      'गुडघ्यात दुखतंय पण औषध घेतलंय.',
+      'Grandmother',
+    );
+    assert.equal(summary.cueEnglish.includes('Knee has been aching'), true);
+    assert.equal(summary.detectedLang, 'mr-IN');
+    assert.ok(summary.cueRaw.length <= 220);
+    assert.ok(summary.cueEnglish.length <= 220);
+
+    chatContent = 'not json at all';
+    const fallback = await summarizeCallToSingleCue('test-key', 'Exact spoken words here.', 'Mother');
+    assert.equal(fallback.cueRaw, 'Exact spoken words here.');
+    assert.equal(fallback.cueEnglish, 'Exact spoken words here.');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

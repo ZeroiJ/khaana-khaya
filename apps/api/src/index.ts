@@ -18,7 +18,9 @@ import {
   matchCoveredCues,
   SarvamApiError,
   scoreCareRadarWithPrism,
+  summarizeCallToSingleCue,
   synthesizeWhisperMp3,
+  transcribeSpeechOnly,
   translateText,
 } from './lib/sarvam.ts';
 import {
@@ -42,6 +44,7 @@ import {
   validateGroupJoinInput,
   validateMemberInput,
   validateResolvePromiseInput,
+  sanitizeCallTranscript,
   validateSourceLang,
   validateSparkCreateInput,
 } from './lib/validation.ts';
@@ -1585,6 +1588,42 @@ app.post('/api/calls/start', guardMutation, async (c) => {
   );
 });
 
+app.post('/api/calls/:sessionId/transcribe', guardMutation, async (c) => {
+  const circleId = c.get('circleId');
+  const sessionId = c.req.param('sessionId').trim();
+  if (!sessionId) return c.json({ error: 'Invalid session ID.' }, 400);
+
+  const session = await c.env.DB.prepare(
+    `SELECT cs.id, cs.status
+     FROM call_sessions cs
+     JOIN members m ON m.id = cs.member_id
+     WHERE cs.id = ? AND m.circle_id = ?`,
+  )
+    .bind(sessionId, circleId)
+    .first<{ id: string; status: string }>();
+
+  if (!session) return c.json({ error: 'Call session not found.' }, 404);
+  if (session.status === 'ended') return c.json({ error: 'Call session already ended.' }, 403);
+
+  const form = await c.req.formData().catch(() => null);
+  if (!form) return c.json({ error: 'Expected valid multipart/form-data.' }, 400);
+
+  const audioCheck = validateAudioUpload(form.get('audio'));
+  if (!audioCheck.ok) return c.json({ error: audioCheck.error }, 400);
+
+  const parsedLang = validateSourceLang(form.get('sourceLang'));
+  if (!parsedLang) return c.json({ error: 'Unsupported sourceLang.' }, 400);
+
+  // Transcription only: no drop insert, no translation, no refresh side effects.
+  const { transcript, sourceLang } = await transcribeSpeechOnly(
+    c.env.SARVAM_API_KEY,
+    audioCheck.file,
+    audioCheck.filename,
+    parsedLang,
+  );
+  return c.json({ ok: true, transcript, sourceLang });
+});
+
 app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
   const circleId = c.get('circleId');
   const sessionId = c.req.param('sessionId').trim();
@@ -1627,6 +1666,7 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
   let audioFilename = 'clip.webm';
   let sourceLang = 'auto';
   let notes = '';
+  let callTranscript = '';
 
   if (contentType.includes('multipart/form-data')) {
     const form = await c.req.formData().catch(() => null);
@@ -1646,11 +1686,16 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
 
     const rawNotes = form.get('notes');
     if (typeof rawNotes === 'string') notes = rawNotes.trim().slice(0, 1000);
+    callTranscript = sanitizeCallTranscript(form.get('callTranscript'));
   } else if (contentType.includes('application/json')) {
-    const body = (await c.req.json().catch(() => null)) as { notes?: unknown } | null;
+    const body = (await c.req.json().catch(() => null)) as {
+      notes?: unknown;
+      callTranscript?: unknown;
+    } | null;
     if (body && typeof body.notes === 'string') {
       notes = body.notes.trim().slice(0, 1000);
     }
+    callTranscript = sanitizeCallTranscript(body?.callTranscript);
   }
 
   const now = Date.now();
@@ -1666,6 +1711,7 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
     createdAt: number;
     usedFallback?: boolean;
   } | null = null;
+  let draftFromCallTranscript = false;
 
   if (audioFile) {
     const dropData = await transcribeAndTranslateClip(
@@ -1707,6 +1753,29 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
       kind: 'debrief',
       createdAt: now,
     };
+  } else if (callTranscript) {
+    // Manual notes/audio debrief wins above, so this never double-spends on summarization.
+    const summary = await summarizeCallToSingleCue(
+      c.env.SARVAM_API_KEY,
+      callTranscript,
+      session.relation,
+    );
+    const cueRaw = summary.cueRaw || callTranscript.slice(0, 220);
+    draftDrop = {
+      id: `drop-${crypto.randomUUID()}`,
+      authorId: 'me',
+      aboutMemberId: session.member_id,
+      rawTranscript: cueRaw,
+      cleanText: cueRaw,
+      sourceLang:
+        summary.detectedLang === 'auto' || summary.detectedLang === 'unknown'
+          ? normalizeLanguageCode(session.preferred_language)
+          : summary.detectedLang,
+      englishCanonicalText: summary.cueEnglish || cueRaw,
+      kind: 'debrief',
+      createdAt: now,
+    };
+    draftFromCallTranscript = true;
   }
 
   const { results: priorCues } = await c.env.DB.prepare(
@@ -1729,7 +1798,10 @@ app.post('/api/calls/:sessionId/end', guardMutation, async (c) => {
 
   const spokenParts = [
     ...capturedDrops.map((d) => d.english_canonical_text || d.clean_text),
-    ...(draftDrop ? [draftDrop.englishCanonicalText || draftDrop.cleanText] : []),
+    ...(callTranscript ? [callTranscript] : []),
+    ...(draftDrop && !draftFromCallTranscript
+      ? [draftDrop.englishCanonicalText || draftDrop.cleanText]
+      : []),
   ]
     .map((s) => s.trim())
     .filter(Boolean);

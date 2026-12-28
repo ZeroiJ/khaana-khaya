@@ -346,3 +346,193 @@ test('Unexpected internal DB errors return generic 500 without leaking raw excep
   assert.equal(body.error, 'Internal server error. Please try again.');
   assert.equal(body.error.includes('SQLITE'), false);
 });
+
+function stubSarvamFetch() {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  const jsonResponse = (obj: unknown) =>
+    new Response(JSON.stringify(obj), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const href = String(url);
+    calls.push(href);
+    if (href.includes('/v2/dictate')) {
+      return jsonResponse({ transcript: '', text: '', language_code: null });
+    }
+    if (href.includes('/speech-to-text')) {
+      return jsonResponse({ transcript: 'Namaste, kashi aahat?', language_code: 'mr-IN' });
+    }
+    if (href.includes('/chat/completions')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        messages?: Array<{ content?: string }>;
+      };
+      const system = body.messages?.[0]?.content ?? '';
+      if (system.includes('saved reminder cues')) {
+        return jsonResponse({ choices: [{ message: { content: '{"coveredIds":[]}' } }] });
+      }
+      if (system.includes('distill')) {
+        return jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  cueRaw: 'गुडघ्याचे दुखणे विचारले.',
+                  cueEnglish: 'Asked about the knee pain and medicine.',
+                  detectedLang: 'mr-IN',
+                }),
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        choices: [{ message: { content: 'Ask about the knee pain and medicine.' } }],
+      });
+    }
+    if (href.includes('/translate')) {
+      return jsonResponse({ translated_text: 'Ask about the knee pain and medicine.' });
+    }
+    if (href.includes('/text-to-speech/stream')) {
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    }
+    if (href.includes('/systemone')) {
+      return jsonResponse({ answers: {} });
+    }
+    return jsonResponse({});
+  }) as typeof fetch;
+
+  return {
+    calls,
+    restore: () => {
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+test('POST /api/calls/:sessionId/transcribe rejects missing/ended sessions and only calls STT', async () => {
+  const stub = stubSarvamFetch();
+  try {
+    const env = makeEnv({ SARVAM_API_KEY: 'test-key' });
+    await app.request('http://localhost/api/members', {}, env);
+
+    const startRes = await app.request(
+      'http://localhost/api/calls/start',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memberId: 'member-maa' }),
+      },
+      env,
+    );
+    assert.equal(startRes.status, 201);
+    const { session } = (await startRes.json()) as { session: { id: string } };
+
+    const makeForm = () => {
+      const form = new FormData();
+      form.append('audio', new Blob(['fake-audio'], { type: 'audio/webm' }), 'clip.webm');
+      form.append('sourceLang', 'auto');
+      return form;
+    };
+
+    const missingRes = await app.request(
+      'http://localhost/api/calls/session-does-not-exist/transcribe',
+      { method: 'POST', body: makeForm() },
+      env,
+    );
+    assert.equal(missingRes.status, 404);
+    assert.equal(stub.calls.some((c) => c.includes('/speech-to-text')), false);
+
+    const okRes = await app.request(
+      `http://localhost/api/calls/${encodeURIComponent(session.id)}/transcribe`,
+      { method: 'POST', body: makeForm() },
+      env,
+    );
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as { ok: boolean; transcript: string; sourceLang: string };
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.transcript, 'Namaste, kashi aahat?');
+    assert.equal(okBody.sourceLang, 'mr-IN');
+    assert.equal(stub.calls.filter((c) => c.includes('/speech-to-text')).length, 1);
+    assert.equal(stub.calls.some((c) => c.includes('/v2/dictate')), false);
+
+    // Transcription alone must not save any drop.
+    const dropsRes = await app.request('http://localhost/api/members/member-maa/drops', {}, env);
+    const { drops } = (await dropsRes.json()) as { drops: unknown[] };
+    assert.equal(drops.length, 0);
+
+    const endRes = await app.request(
+      `http://localhost/api/calls/${encodeURIComponent(session.id)}/end`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      env,
+    );
+    assert.equal(endRes.status, 200);
+
+    const endedRes = await app.request(
+      `http://localhost/api/calls/${encodeURIComponent(session.id)}/transcribe`,
+      { method: 'POST', body: makeForm() },
+      env,
+    );
+    assert.equal(endedRes.status, 403);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('POST /api/calls/:sessionId/end with callTranscript saves 1 debrief drop and updates lastCalledAt', async () => {
+  const stub = stubSarvamFetch();
+  try {
+    const env = makeEnv({ SARVAM_API_KEY: 'test-key' });
+    await app.request('http://localhost/api/members', {}, env);
+
+    const startRes = await app.request(
+      'http://localhost/api/calls/start',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memberId: 'member-maa' }),
+      },
+      env,
+    );
+    assert.equal(startRes.status, 201);
+    const { session } = (await startRes.json()) as { session: { id: string } };
+
+    const endRes = await app.request(
+      `http://localhost/api/calls/${encodeURIComponent(session.id)}/end`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          callTranscript: 'गुडघ्यात थोडं दुखतंय पण औषध घेतलंय. Knee pain since Tuesday.',
+        }),
+      },
+      env,
+    );
+    assert.equal(endRes.status, 200);
+    const body = (await endRes.json()) as {
+      ok: boolean;
+      memberId: string;
+      lastCalledAt: number;
+      drop?: { kind: string; rawTranscript: string; englishCanonicalText: string };
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.memberId, 'member-maa');
+    assert.equal(body.drop?.kind, 'debrief');
+    assert.equal(body.drop?.rawTranscript, 'गुडघ्याचे दुखणे विचारले.');
+    assert.equal(body.drop?.englishCanonicalText, 'Asked about the knee pain and medicine.');
+    assert.equal(stub.calls.some((c) => c.includes('/v2/dictate')), false);
+    assert.equal(stub.calls.some((c) => c.includes('/speech-to-text')), false);
+
+    const dropsRes = await app.request('http://localhost/api/members/member-maa/drops', {}, env);
+    const { drops } = (await dropsRes.json()) as { drops: Array<{ kind: string }> };
+    assert.equal(drops.length, 1);
+    assert.equal(drops[0].kind, 'debrief');
+
+    const membersRes = await app.request('http://localhost/api/members', {}, env);
+    const { members } = (await membersRes.json()) as {
+      members: Array<{ id: string; lastCalledAt: number | null }>;
+    };
+    assert.equal(members.find((m) => m.id === 'member-maa')?.lastCalledAt, body.lastCalledAt);
+  } finally {
+    stub.restore();
+  }
+});
