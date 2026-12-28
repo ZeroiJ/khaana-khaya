@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.6] - 2026-12-28 (Clear End Call vs Finish Without a Note)
+
+### Changed
+- **Call Finish Buttons (`apps/web/src/components/CallSessionBar.tsx`):**
+  - Secondary **`Finish Without a Note`** now ends the call with zero notes saved and 0 Sarvam credits (local speech clips/pending chunks discarded, no transcription), while primary **`End Call`** directly below runs the full flow (transcribes Companion clips and/or saves the typed/debrief note as 1 cue), with a hint line when a note or clips are ready to save.
+  - **`We didn’t talk` / Cancel** is now visible even while Live Listen is active and stops the mic (`releaseStream`) before discarding everything.
+
 ## [0.5.5] - 2026-12-28 (Zero-Credit Companion Calls & Single-Cue Debrief)
 
 ### Fixed & Changed

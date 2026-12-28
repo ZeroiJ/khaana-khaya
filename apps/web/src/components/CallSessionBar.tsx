@@ -244,6 +244,9 @@ export function CallSessionBar({
 
   // Leaves "last called" untouched because the call never happened.
   function handleCancel() {
+    manualStopRef.current = true;
+    wantContinueRef.current = false;
+    releaseStream();
     // Local clips were never uploaded, so cancelling spends 0 credits.
     capturedClipsRef.current = [];
     finalTranscriptCacheRef.current = null;
@@ -653,13 +656,33 @@ export function CallSessionBar({
     releaseStream();
   }
 
-  async function finalizeCall(debriefClip?: RecordedClip): Promise<boolean> {
+  async function finalizeCall(opts?: {
+    debriefClip?: RecordedClip;
+    skipNote?: boolean;
+  }): Promise<boolean> {
     if (isEnding) return false;
     setIsEnding(true);
     setSyncError(null);
+    const debriefClip = opts?.debriefClip;
 
     try {
       await stopActiveCaptureBeforeEnd();
+
+      if (opts?.skipNote) {
+        // Discard every local clip/pending chunk: 0 credits, no note saved.
+        capturedClipsRef.current = [];
+        pendingRef.current = [];
+        finalTranscriptCacheRef.current = null;
+        setCapturedClipCount(0);
+        const res = await endCallSession(
+          session.id,
+          { sourceLang: speechLang },
+          authRef.current,
+        );
+        clearCallBuffer(member.id);
+        onCallEnded(res);
+        return true;
+      }
 
       const clips: CapturedClip[] = [...capturedClipsRef.current];
       // Legacy pending chunks (saved by older app versions) join the same transcribe-once flow.
@@ -756,6 +779,12 @@ export function CallSessionBar({
   }
 
   const segLeftSec = Math.max(0, Math.ceil((SEGMENT_MS - segmentElapsedMs) / 1000));
+  const endCallHint = [
+    debriefNotes.trim() ? 'your typed note' : null,
+    capturedClipCount > 0 ? `${capturedClipCount} speech clip(s)` : null,
+  ]
+    .filter(Boolean)
+    .join(' / ');
 
   return (
     <div className="space-y-3 rounded-xl border border-[#2E6F40]/30 bg-[#F2F9F4] p-3.5">
@@ -767,7 +796,7 @@ export function CallSessionBar({
             isSaving={isEnding}
             buttonLabel="🎙️ Tell me about it (25s)"
             saveLabel="Save & Finish"
-            onSave={(clip) => finalizeCall(clip)}
+            onSave={(clip) => finalizeCall({ debriefClip: clip })}
           />
           <input
             aria-label={`Note about your call with ${member.name}`}
@@ -919,17 +948,30 @@ export function CallSessionBar({
       )}
 
       {called && (
-        <button
-          type="button"
-          disabled={isEnding}
-          onClick={() => void finalizeCall()}
-          className="w-full rounded-xl bg-[#1F1A14] px-4 py-3 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
-        >
-          {isEnding ? 'Saving...' : debriefNotes.trim() ? 'Save Note & Finish' : 'Finish Without a Note'}
-        </button>
+        <>
+          <button
+            type="button"
+            disabled={isEnding}
+            onClick={() => void finalizeCall({ skipNote: true })}
+            className="w-full rounded-xl border border-[#E8DEC8] bg-white px-4 py-3 text-sm font-semibold text-[#1F1A14] transition active:scale-[0.99] disabled:opacity-60"
+          >
+            Finish Without a Note
+          </button>
+          {endCallHint && (
+            <p className="text-center text-xs text-[#6B5E4C]">Saves {endCallHint} into 1 cue</p>
+          )}
+          <button
+            type="button"
+            disabled={isEnding}
+            onClick={() => void finalizeCall()}
+            className="w-full rounded-xl bg-[#1F1A14] px-4 py-3 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-60"
+          >
+            {isEnding ? 'Ending Call...' : 'End Call'}
+          </button>
+        </>
       )}
 
-      {!isListening && (
+      {(
         <div className="flex justify-center gap-6 text-sm font-medium text-[#4A3F32]">
           {!called && (
             <button type="button" onClick={markCalled} className="py-1.5 underline">
