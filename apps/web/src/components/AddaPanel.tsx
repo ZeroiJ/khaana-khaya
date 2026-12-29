@@ -116,6 +116,26 @@ export function AddaPanel({ auth, groups = [], onAuthError }: AddaPanelProps) {
     }
   }
 
+  // Background-only: prepares idx+1 server-side without touching preparingIdx UI.
+  function prefetchNextSegment(ep: AddaEpisode, idx: number) {
+    const next = ep.segments[idx + 1];
+    if (!next || next.hasAudio) return;
+    void prepareAddaSegment(ep.id, next.idx, auth)
+      .then((res) => {
+        setEpisode((prev) =>
+          prev && prev.id === ep.id
+            ? {
+                ...prev,
+                segments: prev.segments.map((s) =>
+                  s.idx === next.idx ? { ...s, textNative: res.textNative, hasAudio: true } : s,
+                ),
+              }
+            : prev,
+        );
+      })
+      .catch(() => {});
+  }
+
   async function playSegment(idx: number, chainAll: boolean) {
     if (!episode) return;
     setError(null);
@@ -125,6 +145,7 @@ export function AddaPanel({ auth, groups = [], onAuthError }: AddaPanelProps) {
     const alreadyReady = Boolean(episode.segments[idx]?.hasAudio);
     const ready = await ensureSegmentPrepared(episode, idx);
     if (!ready) return;
+    prefetchNextSegment(episode, idx);
 
     const el = audioRef.current;
     if (!el) return;

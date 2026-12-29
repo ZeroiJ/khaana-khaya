@@ -168,6 +168,29 @@ export function JoinGroupView({ token }: JoinGroupViewProps) {
       }
     }
 
+    // Background-only prefetch of the next segment: no preparingIdx UI, silent on failure.
+    const nextSeg = ep.segments[idx + 1];
+    if (nextSeg && !nextSeg.hasAudio) {
+      const nextIdx = nextSeg.idx;
+      void prepareGuestAddaSegment(token, ep.id, nextIdx)
+        .then((res) => {
+          setDetails((prev) =>
+            prev?.latestEpisode && prev.latestEpisode.id === ep.id
+              ? {
+                  ...prev,
+                  latestEpisode: {
+                    ...prev.latestEpisode,
+                    segments: prev.latestEpisode.segments.map((s) =>
+                      s.idx === nextIdx ? { ...s, textNative: res.textNative, hasAudio: true } : s,
+                    ),
+                  },
+                }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    }
+
     const el = audioRef.current;
     if (!el) return;
     const url = guestAddaAudioUrl(token, ep.id, idx);

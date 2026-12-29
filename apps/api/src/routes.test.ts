@@ -536,3 +536,46 @@ test('POST /api/calls/:sessionId/end with callTranscript saves 1 debrief drop an
     stub.restore();
   }
 });
+
+test('POST /api/demo/seed uses fictional phones and seeds the warm demo Adda episode', async () => {
+  const env = makeEnv();
+  const seedRes = await app.request('http://localhost/api/demo/seed', { method: 'POST' }, env);
+  assert.equal(seedRes.status, 200);
+  const seedBody = (await seedRes.json()) as { ok: boolean; seededAdda?: string };
+  assert.equal(seedBody.ok, true);
+  assert.equal(seedBody.seededAdda, 'demo-adda-1');
+
+  const membersRes = await app.request('http://localhost/api/members', {}, env);
+  const { members } = (await membersRes.json()) as {
+    members: Array<{ name: string; phoneNumber: string }>;
+  };
+  assert.equal(members.length, 4);
+  for (const m of members) {
+    assert.match(m.phoneNumber, /^\+91000000000[1-4]$/);
+  }
+
+  const addaRes = await app.request('http://localhost/api/adda/latest', {}, env);
+  assert.equal(addaRes.status, 200);
+  const { episode } = (await addaRes.json()) as {
+    episode: {
+      id: string;
+      title: string;
+      segments: Array<{ idx: number; memberName: string; textEnglish: string; hasAudio: boolean }>;
+    } | null;
+  };
+  assert.equal(episode?.id, 'demo-adda-1');
+  assert.equal(episode?.title, 'Sunday Family Adda');
+  assert.equal(episode?.segments.length, 3);
+  assert.match(episode?.segments[0].textEnglish ?? '', /ginger tea/);
+  assert.match(episode?.segments[1].textEnglish ?? '', /Pune train/);
+  assert.match(episode?.segments[2].textEnglish ?? '', /balcony plants/);
+  // Seeding leaves audio unprepared; /prepare caches it during warm-up.
+  assert.equal(episode?.segments.every((s) => !s.hasAudio), true);
+
+  // Re-seeding replaces the demo episode instead of duplicating it.
+  const reseedRes = await app.request('http://localhost/api/demo/seed', { method: 'POST' }, env);
+  assert.equal(reseedRes.status, 200);
+  const addaAfterRes = await app.request('http://localhost/api/adda/latest', {}, env);
+  const after = (await addaAfterRes.json()) as { episode: { segments: unknown[] } | null };
+  assert.equal(after.episode?.segments.length, 3);
+});

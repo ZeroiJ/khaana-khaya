@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.7] - 2026-12-29 (Day 5 Final Polish: Fictional Demo Numbers, Respectful Pronouns, Adda Prefetch & Seeded Demo Episode)
+
+### Fixed & Changed
+- **Fictional Demo Phone Numbers (`apps/api/src/index.ts`):** `POST /api/demo/seed` now uses `+910000000001`..`+910000000004` so judges tapping Dial can never reach a real stranger.
+- **Respectful Elder Pronouns (`apps/api/src/lib/sarvam.ts`):** `buildWhisperPrompts` and `buildSparkPrompts` share a strict grammar rule — consistent respectful/plural forms (Marathi `तुम्ही / त्यांना / त्यांचे`, Hindi `आप / उन्हें / उनके`), never mixing casual `तू / तिला / तुझा / उसे`.
+- **Sunday Adda Prefetch (`apps/web/src/components/AddaPanel.tsx`, `JoinGroupView.tsx`):** playing a segment quietly prepares segment `idx+1` in the background (no `preparingIdx` UI, silent failure) for zero dead-air between parts.
+- **Warm Demo Adda (`apps/api/src/index.ts`):** `POST /api/demo/seed` now replaces stale `demo-adda-%` episodes and seeds `demo-adda-1` (“Sunday Family Adda”, 3 segments: Dadi’s knee + ginger tea, Papa’s Friday Pune train, Maa’s balcony plants & Lonavala trek); segment audio is cached via `/prepare` during warm-up.
+
 ## [0.5.6] - 2026-12-28 (Clear End Call vs Finish Without a Note)
 
 ### Changed

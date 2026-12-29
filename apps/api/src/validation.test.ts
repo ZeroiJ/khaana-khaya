@@ -306,6 +306,8 @@ test('buildWhisperPrompts speaks to the user using relation without memberName',
   });
 
   assert.match(systemPrompt, /Speak TO THE USER, never to the relative/);
+  assert.match(systemPrompt, /तुम्ही \/ त्यांना \/ त्यांचे/);
+  assert.match(systemPrompt, /आप \/ उन्हें \/ उनके/);
   assert.match(userPrompt, /Relation: your grandmother/);
   assert.equal(userPrompt.includes('Dadi'), false);
 });
@@ -323,6 +325,8 @@ test('buildSparkPrompts speaks to recipient in second person without memberName'
   });
 
   assert.match(systemPrompt, /second person \("you"\)/);
+  assert.match(systemPrompt, /तुम्ही \/ त्यांना \/ त्यांचे/);
+  assert.match(systemPrompt, /आप \/ उन्हें \/ उनके/);
   assert.match(systemPrompt, /Never start with or use names/);
   assert.match(userPrompt, /Relation: Grandmother/);
   assert.equal(userPrompt.includes('Dadi'), false);

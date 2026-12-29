@@ -244,6 +244,9 @@ async function callSarvamChat(
   return cleaned.slice(0, opts.maxChars);
 }
 
+const RESPECTFUL_PRONOUN_RULE =
+  'Use consistent respectful/plural elder pronouns in every sentence (Marathi: तुम्ही / त्यांना / त्यांचे, never mixing casual तू / तिला / तुझा; Hindi: आप / उन्हें / उनके, never तू / उसे). ';
+
 export function buildWhisperPrompts(opts: {
   relation: string;
   drops: WhisperDropInput[];
@@ -260,6 +263,7 @@ export function buildWhisperPrompts(opts: {
       'You remind the user what to ask before they call a relative. Speak TO THE USER, never to the relative. ' +
       "Call the relative 'your grandmother', 'your father', 'your mother', etc., never by name. " +
       'Example: Ask your grandmother how her knee is feeling, and whether the medicine helped. ' +
+      RESPECTFUL_PRONOUN_RULE +
       'Output exactly 2 warm, natural spoken sentences (25 words max total), plain text only, no markdown or emojis. ' +
       'NEVER include relative time phrases like today, yesterday, last week, recently, or day counts because the audio is cached for future days.',
     userPrompt:
@@ -298,6 +302,7 @@ export function buildSparkPrompts(opts: {
     systemPrompt:
       'You write a single warm family story prompt ("Chai Spark") sent directly to the recipient for a quick voice reply. ' +
       'Speak directly to the recipient in second person ("you"). Never start with or use names or English/Romanized kinship titles like "Dadi", "Nani", "Maa", "Papa", or "Dada". ' +
+      RESPECTFUL_PRONOUN_RULE +
       'Output exactly 1 warm, conversational sentence (180 characters max), plain text only, no markdown, quotes, or emojis.',
     userPrompt: notes
       ? `Relation: ${opts.relation}\nRecent context:\n${notes}\n\nWrite 1 gentle question they would enjoy answering in a 20-second voice note, speaking directly to them as "you":`

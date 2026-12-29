@@ -1070,7 +1070,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       id: demoIds[0],
       name: 'Maa',
       relation: 'Mother',
-      phone: '+919820011221',
+      phone: '+910000000001',
       lang: 'hi-IN',
       lastCalledAt: now - 2 * dayMs,
       createdAt: now - 10_000,
@@ -1079,7 +1079,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       id: demoIds[1],
       name: 'Dadi',
       relation: 'Grandmother',
-      phone: '+919820011222',
+      phone: '+910000000002',
       lang: 'mr-IN',
       lastCalledAt: now - 6 * dayMs,
       createdAt: now - 9_000,
@@ -1088,7 +1088,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       id: demoIds[2],
       name: 'Papa',
       relation: 'Father',
-      phone: '+919820011223',
+      phone: '+910000000003',
       lang: 'hi-IN',
       lastCalledAt: now - 4 * dayMs,
       createdAt: now - 8_000,
@@ -1097,7 +1097,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
       id: demoIds[3],
       name: 'Best Friend',
       relation: 'Friend',
-      phone: '+919820011224',
+      phone: '+910000000004',
       lang: 'en-IN',
       lastCalledAt: now - 8 * dayMs,
       createdAt: now - 7_000,
@@ -1207,6 +1207,54 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
     },
   ];
 
+  const demoAddaId = `${prefix}demo-adda-1`;
+  const demoAddaSegments: AddaSegmentDraft[] = [
+    {
+      speakerLabel: 'Sunday Adda',
+      memberName: 'Dadi',
+      textEnglish:
+        "Dadi says her knee still aches a little, but a warm cup of ginger tea and her morning medicine keep her going — and she loved hearing everyone's voices this week.",
+    },
+    {
+      speakerLabel: 'Sunday Adda',
+      memberName: 'Papa',
+      textEnglish:
+        "Papa is looking forward to Friday's Pune train journey, and asked us to remind him to book the tickets early so he can reach home comfortably and on time.",
+    },
+    {
+      speakerLabel: 'Sunday Adda',
+      memberName: 'Maa',
+      textEnglish:
+        'Maa has been tending her balcony plants with great care, and the family is still dreaming about the Lonavala weekend trek — fresh air, good food, and time together.',
+    },
+  ];
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      'DELETE FROM adda_segments WHERE episode_id IN (SELECT id FROM adda_episodes WHERE circle_id = ? AND id LIKE ?)',
+    ).bind(circleId, `${prefix}demo-adda-%`),
+    c.env.DB.prepare('DELETE FROM adda_episodes WHERE circle_id = ? AND id LIKE ?').bind(
+      circleId,
+      `${prefix}demo-adda-%`,
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO adda_episodes (id, circle_id, group_id, target_lang, title, segments_json, created_at)
+       VALUES (?, ?, NULL, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         circle_id = excluded.circle_id,
+         group_id = NULL,
+         target_lang = excluded.target_lang,
+         title = excluded.title,
+         segments_json = excluded.segments_json,
+         created_at = excluded.created_at`,
+    ).bind(demoAddaId, circleId, 'en-IN', 'Sunday Family Adda', JSON.stringify(demoAddaSegments), now),
+    ...demoAddaSegments.map((seg, idx) =>
+      c.env.DB.prepare(
+        'INSERT INTO adda_segments (episode_id, idx, text_native, audio_mp3, updated_at) VALUES (?, ?, ?, NULL, ?)',
+      ).bind(demoAddaId, idx, seg.textEnglish, now),
+    ),
+  ]);
+
   await c.env.DB.batch([
     ...demoMembers.map((m) =>
       c.env.DB.prepare(
@@ -1267,7 +1315,7 @@ app.post('/api/demo/seed', guardMutation, async (c) => {
     ),
   ]);
 
-  return c.json({ ok: true, seededMembers: demoMembers.length });
+  return c.json({ ok: true, seededMembers: demoMembers.length, seededAdda: demoAddaId });
 });
 
 app.get('/api/members/:id/drops', guardRead, async (c) => {
